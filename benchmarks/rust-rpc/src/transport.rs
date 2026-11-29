@@ -490,7 +490,11 @@ async fn proxy(listener: TcpListener, backend: SocketAddr, count: Arc<Link>) -> 
     }
 }
 
-pub(super) async fn start(kind: Kind, buffered: bool) -> Result<(Workload, Arc<Link>)> {
+pub(super) async fn start(
+    kind: Kind,
+    buffered: bool,
+    count: Option<Arc<Link>>,
+) -> Result<Workload> {
     let board = Arc::new(Board::new());
     let server = TcpListener::bind("127.0.0.1:0").await?;
     let backend = server.local_addr()?;
@@ -514,10 +518,14 @@ pub(super) async fn start(kind: Kind, buffered: bool) -> Result<(Workload, Arc<L
             );
         }
     }
-    let link = TcpListener::bind("127.0.0.1:0").await?;
-    let addr = link.local_addr()?;
-    let count = Arc::new(Link::default());
-    tokio::spawn(proxy(link, backend, count.clone()));
+    let addr = if let Some(count) = count {
+        let link = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = link.local_addr()?;
+        tokio::spawn(proxy(link, backend, count));
+        addr
+    } else {
+        backend
+    };
     let mut teacher = Session::connect(&kind, addr, buffered).await?;
     let mut student = Session::connect(&kind, addr, buffered).await?;
     for peer in [&mut teacher, &mut student] {
@@ -530,12 +538,9 @@ pub(super) async fn start(kind: Kind, buffered: bool) -> Result<(Workload, Arc<L
             })
         );
     }
-    Ok((
-        Workload {
-            teacher,
-            student,
-            index: [0; 3],
-        },
-        count,
-    ))
+    Ok(Workload {
+        teacher,
+        student,
+        index: [0; 3],
+    })
 }

@@ -96,9 +96,10 @@ This runner uses `pojoc-prpc` and Tonic with the same schemas and in-memory
 workloads as the RPC suite above. Both clients and servers use Rust, with
 two persistent connections per transport on loopback. Each settings or
 drawing sample waits for the caller's reply and the other peer's update.
-The JSON reports median and p95 completion latency in nanoseconds, median
-peer delivery latency, and median TCP payload bytes counted by a proxy.
-TCP/IP headers and session setup are outside the measured bytes.
+The JSON reports median and p95 completion latency in nanoseconds and median
+peer delivery latency on direct loopback connections. A separate pass replays
+the same workload through a TCP proxy to count median payload bytes. TCP/IP
+headers and session setup are outside the measured bytes.
 
 Run in fresh processes and alternate `BENCH_START=0` and `BENCH_START=1`
 to swap the initial transport order. Set `BENCH_DRAWING_REPEATS=24000`
