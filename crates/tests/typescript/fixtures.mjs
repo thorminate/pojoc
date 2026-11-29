@@ -39,6 +39,9 @@ async function generate(schema, directory, flags = []) {
 
   const filepath = join(directory, `${schema}.ts`);
   const source = readFileSync(filepath, "utf8");
+  if (/^\s*\/\/\s*@ts-(?:nocheck|ignore|expect-error)\b/m.test(source)) {
+    throw new Error("Generated fixture suppresses TypeScript checks: " + filepath);
+  }
   if (
     /\b(?:SchemaSpec|makeCodec|WeakMap|writeScalar)\b|\bclass Writer\b/.test(
       source,
@@ -67,12 +70,18 @@ for (const schema of [
   "fixed_envelope",
   "typescript_formatting",
   "typescript_query",
+  "typescript_open",
+  "typescript_tail_string",
+  "wire_order",
+  "wire_order_reordered",
+  "wire_tail",
+  "wire_tail_union",
 ]) {
   await generate(schema, out);
 }
 for (const [profile, flags] of [
   ["bun", ["--bun"]],
-  ["node", ["--runtime", "node"]],
+  ["node", ["--node"]],
 ]) {
   for (const schema of [
     "edge",
@@ -81,6 +90,9 @@ for (const [profile, flags] of [
     "typescript_fixed_records",
     "fixed_envelope",
     "typescript_query",
+    "typescript_open",
+    "typescript_tail_string",
+    "wire_tail",
   ]) {
     await generate(schema, join(out, profile), flags);
   }

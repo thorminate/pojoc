@@ -1,0 +1,14 @@
+schema CompactUserBatch {
+  version 3 {
+    type User {
+      id: varint32 = 0
+      name: string = ""
+      region: string = ""
+    }
+
+    fields {
+      users: [User](max: 32) = []
+      source: string = ""
+    }
+  }
+}

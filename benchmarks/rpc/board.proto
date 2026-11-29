@@ -1,0 +1,38 @@
+syntax = "proto3";
+package benchmark;
+
+service Board {
+  rpc Session(stream Request) returns (stream Response);
+}
+
+message Settings {
+  bool showScore = 1;
+  bool showAnswer = 2;
+}
+message Drawing { string dataUrl = 1; }
+message Recovery { uint32 studentId = 1; }
+message Snapshot {
+  uint32 studentId = 1;
+  bool showScore = 2;
+  bool showAnswer = 3;
+  string dataUrl = 4;
+}
+message Ack { bool success = 1; }
+message Request {
+  uint32 id = 1;
+  oneof method {
+    Settings settings = 2;
+    Drawing submit = 3;
+    Recovery recover = 4;
+  }
+}
+message Response {
+  uint32 id = 1;
+  oneof message {
+    Ack ack = 2;
+    Snapshot snapshot = 3;
+    Settings settings = 4;
+    Drawing drawing = 5;
+    bool ready = 6;
+  }
+}

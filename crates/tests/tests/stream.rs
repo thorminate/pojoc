@@ -283,21 +283,34 @@ fn lazy_stream_preserves_raw_array_lengths_across_layouts() {
 #[test]
 fn incremental_stream_requires_the_complete_envelope_before_replying() {
     let mut payload = 42_u64.to_le_bytes().to_vec();
-    payload.extend([1, 2, 3]); // One array byte, followed by a trailing byte.
+    payload.extend([1, 2, 3]);
     let request = envelope(1, &payload);
     let mut replies = Vec::new();
     let error = eager::serve(&mut &request[..request.len() - 1], &mut replies, 512).unwrap_err();
     assert_eq!(error.kind(), ErrorKind::UnexpectedEof);
     assert!(replies.is_empty());
 
-    payload[8] = 10; // The array cannot borrow bytes from the next envelope.
-    let mut requests = envelope(1, &payload);
-    requests.extend_from_slice(&request);
-    let mut input = requests.as_slice();
-    let error = eager::serve(&mut input, &mut replies, 512).unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::InvalidData);
-    assert_eq!(input, request);
-    assert!(replies.is_empty());
+    let next = envelope(1, &43_u64.to_le_bytes());
+    let mut requests = request.clone();
+    requests.extend_from_slice(&next);
+    eager::serve(&mut requests.as_slice(), &mut replies, 512).unwrap();
+    let mut pos = 0;
+    let first = eager::open_envelope(&replies, &mut pos).unwrap();
+    assert_eq!(
+        eager::decode_v2(first.payload, &mut 0)
+            .unwrap()
+            .payload
+            .as_slice(),
+        &[1, 2, 3]
+    );
+    let second = eager::open_envelope(&replies, &mut pos).unwrap();
+    assert!(
+        eager::decode_v2(second.payload, &mut 0)
+            .unwrap()
+            .payload
+            .is_empty()
+    );
+    assert_eq!(pos, replies.len());
 }
 
 fn hybrid_requests() -> [Vec<u8>; 3] {

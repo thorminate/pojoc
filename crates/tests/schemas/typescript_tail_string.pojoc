@@ -1,0 +1,8 @@
+schema TypescriptTailString {
+  version 1 {
+    fields { text: string }
+  }
+  version 2 {
+    diff { ~ text -> label: string }
+  }
+}

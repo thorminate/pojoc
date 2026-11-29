@@ -90,6 +90,11 @@ pub fn write_array_len(buf: &mut Vec<u8>, len: usize) {
 #[inline]
 pub fn write_pod_array<T: crate::WireScalar>(buf: &mut Vec<u8>, values: &[T]) {
     write_array_len(buf, values.len());
+    write_tail_pod_array(buf, values);
+}
+
+#[inline]
+pub fn write_tail_pod_array<T: crate::WireScalar>(buf: &mut Vec<u8>, values: &[T]) {
     if cfg!(target_endian = "little") {
         buf.extend_from_slice(bytemuck::cast_slice(values));
     } else {
@@ -108,6 +113,16 @@ pub fn write_fixed_pod_array<T: crate::WireScalar, const N: usize>(
     } else {
         let swapped: [T; N] = std::array::from_fn(|i| arr[i].to_wire_le());
         buf.extend_from_slice(bytemuck::cast_slice(&swapped));
+    }
+}
+
+#[inline]
+pub fn write_tail_strings(buf: &mut Vec<u8>, values: &[&str]) {
+    if let Some((last, prefix)) = values.split_last() {
+        for value in prefix {
+            write_string(buf, value);
+        }
+        buf.extend_from_slice(last.as_bytes());
     }
 }
 

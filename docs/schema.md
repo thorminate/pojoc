@@ -587,10 +587,47 @@ drawn from a small pool.
 
 ---
 
+## Wire layout
+
+A record starts with its presence bitmap, followed by the fixed-width block,
+the seekable variable-width fields, and the other fields. Within each group,
+fields are ordered by their original declared names, compared lexicographically
+by UTF-8 bytes. The bitmap follows that same wire order. A rename keeps the
+original name for layout purposes. If a diff reuses a name, the older field
+identity sorts first when both fields share a group. Constants occupy no bytes.
+The field ordering rule is independent of enum and union discriminants.
+
+A root envelope or a known union variant gives its payload an exact end.
+In a bounded record, the compiler moves one eligible non-seekable, eager field
+to the end. A version keeps its predecessor's choice while that field is
+eligible. Otherwise the preference is a plain string, a variable array of
+positive fixed-width elements, then an array of plain strings. The field
+ordering key breaks ties. Optional fields keep their presence bit. Inline records,
+including imported roots, retain their lengths and counts.
+
+- A string occupies the remaining UTF-8 bytes.
+- A variable fixed-width array takes its count from the remaining bytes divided
+  by the element width. A partial element is invalid. This includes raw byte
+  arrays with width one.
+- An array of plain strings keeps its count unless the schema fixes it. All
+  strings before the last retain their length prefixes. The last string takes
+  the remaining bytes. A count of zero leaves no string bytes.
+- The union always retains its payload length. A plain string variant can use
+  that length directly. Unknown variants can forward the full raw payload.
+  Interned strings still use table indices.
+
+Record references use their resolved versions, including inside arrays and
+unions. Readers project those versions into the current shape. Regenerate
+consumers together when moving from the prototype layout to this format.
+
 ## Schema evolution
 
 Both targets decode into the latest shape. Rust's `encode_for_version` and
 TypeScript's `encodeForVersion` write an envelope for a selected version.
+TypeScript also generates `encodePayloadForVersion` and
+`decodePayloadForVersion` for transports that supply both an exact byte
+boundary and the schema version. These functions use the same versioned
+payload layout as the framed codecs. Pass the complete payload to the decoder.
 The compiler tracks each field across renames and retypes. Use `diff` to evolve
 the root message and `extends` to evolve a named type.
 
@@ -725,8 +762,8 @@ hand. It prints declared enums, bitsets, unions and types followed by the root
 TypeScript.
 
 The TypeScript target imports the `pojoc` npm runtime by default. Use
-`--standalone` to embed the runtime, `--runtime portable|bun|node` to select
-a runtime profile, or `--compact` to omit dedicated seek code for historical
+`--standalone` to embed the runtime, `--node` or `--bun` to select a runtime
+profile, or `--compact` to omit dedicated seek code for historical
 layouts. Historical seeks fall back to decoding when a dedicated path is
 unavailable. See the [TypeScript runtime guide](../packages/runtime/README.md)
 for setup and examples.

@@ -1,0 +1,5 @@
+schema Ack {
+  version 1 {
+    fields { success: bool }
+  }
+}

@@ -115,9 +115,16 @@ jobs:
           archive=$(npm pack ./packages/runtime --pack-destination "$consumer" --silent)
           echo '{"private":true,"type":"module"}' > "$consumer/package.json"
           npm install --prefix "$consumer" --ignore-scripts --no-audit --no-fund --no-package-lock "$consumer/$archive"
-          deno check --no-config --node-modules-dir=manual 'crates/tests/typescript/generated/npm/*.ts'
+          deno check --config crates/tests/typescript/deno.generated.json --node-modules-dir=manual "$consumer"/*.ts "$consumer"/{node,bun,compact}/*.ts
           npm --prefix crates/tests/typescript run test:node -- --npm-runtime
           npm --prefix crates/tests/typescript run test:bun -- --npm-runtime
+
+      - name: Test pRPC v1 and the Rust and TypeScript example
+        run: |
+          npm ci --prefix packages/prpc
+          npm --prefix packages/prpc test
+          npm ci --prefix examples/pojoc-rpc
+          npm --prefix examples/pojoc-rpc test
 
       - name: Install extension dependencies
         working-directory: vscode-extension

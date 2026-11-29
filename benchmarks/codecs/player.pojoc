@@ -1,0 +1,8 @@
+schema Player {
+  version 1 {
+    fields {
+      id: seekable u32
+      name: string
+    }
+  }
+}

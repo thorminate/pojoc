@@ -1,0 +1,25 @@
+{
+  "name": "rpc-comparison",
+  "type": "module",
+  "private": true,
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "generate": "node generate.mjs",
+    "bench": "node bench.mjs"
+  },
+  "dependencies": {
+    "@deepkit/rpc": "1.1.0",
+    "@deepkit/rpc-tcp": "1.1.0",
+    "@deepkit/type-compiler": "1.1.0",
+    "@grpc/grpc-js": "1.14.7",
+    "@grpc/proto-loader": "0.8.1",
+    "@pojoc/prpc": "file:../../packages/prpc",
+    "@types/node": "24.10.1",
+    "rxjs": "7.8.2",
+    "socket.io": "4.8.1",
+    "socket.io-client": "4.8.1",
+    "typescript": "5.9.3"
+  }
+}

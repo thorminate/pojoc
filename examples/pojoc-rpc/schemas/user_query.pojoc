@@ -1,0 +1,12 @@
+schema UserQuery {
+  version 1 {
+    fields {
+      offset: u32 = 0
+      limit: u8(min: 1, max: 32) = 10
+    }
+  }
+
+  version 2 {
+    diff { + region: string? }
+  }
+}

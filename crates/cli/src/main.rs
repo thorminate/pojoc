@@ -49,12 +49,12 @@ struct BuildArgs {
     #[arg(long)]
     compact: bool,
 
-    /// Select a TypeScript runtime profile [portable, bun, node].
-    #[arg(long, value_name = "PROFILE")]
-    runtime: Option<RuntimeProfile>,
+    /// Select the Node.js profile for TypeScript.
+    #[arg(long, conflicts_with = "bun")]
+    node: bool,
 
-    /// Shorthand for --runtime bun.
-    #[arg(long, conflicts_with = "runtime")]
+    /// Select the Bun profile for TypeScript.
+    #[arg(long)]
     bun: bool,
 
     /// Print per-file diagnostics
@@ -140,7 +140,7 @@ fn build(args: BuildArgs) -> i32 {
         target,
         standalone,
         compact,
-        runtime,
+        node,
         bun,
         verbose,
         no_serde,
@@ -156,8 +156,9 @@ fn build(args: BuildArgs) -> i32 {
             eprintln!("error: --compact is a TypeScript target option");
             return 1;
         }
-        Target::Rust if runtime.is_some() || bun => {
-            eprintln!("error: --runtime and --bun are TypeScript target options");
+        Target::Rust if node || bun => {
+            let flag = if node { "--node" } else { "--bun" };
+            eprintln!("error: {flag} is a TypeScript target option");
             return 1;
         }
         Target::Typescript if emit_bin || no_serde => {
@@ -195,8 +196,10 @@ fn build(args: BuildArgs) -> i32 {
         Target::Typescript => {
             let profile = if bun {
                 RuntimeProfile::Bun
+            } else if node {
+                RuntimeProfile::Node
             } else {
-                runtime.unwrap_or_default()
+                RuntimeProfile::Portable
             };
             let result = generate_with_options(
                 &schema,

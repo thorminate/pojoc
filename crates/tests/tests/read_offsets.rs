@@ -13,14 +13,14 @@ fn payload(version: u64, blob: &[u8]) -> Vec<u8> {
         write_u32(&mut payload, 0x1234);
     }
     write_bytes(&mut payload, blob);
-    if version == 1 {
-        write_array_len(&mut payload, 0);
-    }
     for (key, value) in [(11, 42), (103, 211)] {
         write_u32(&mut payload, key);
         write_u16(&mut payload, value);
     }
     write_string(&mut payload, "after the map");
+    if version == 1 {
+        write_array_len(&mut payload, 0);
+    }
     payload
 }
 
@@ -88,11 +88,19 @@ fn truncated_fixed_block_and_seek_prefixes_return_errors() {
         for end in 0..payload.len() {
             let frame = envelope(version, &payload[..end]);
             assert!(codec::decode(&frame).is_err(), "v{version} cut at {end}");
-            assert!(
-                codec::seek_marker(&frame).is_err(),
-                "v{version} cut at {end}"
-            );
-            assert!(pluck!(codec, &frame, stamp, marker).is_err());
+            if version == 1 && end == payload.len() - 1 {
+                assert_eq!(codec::seek_marker(&frame).unwrap(), "after the map");
+                assert_eq!(
+                    pluck!(codec, &frame, stamp, marker).unwrap(),
+                    (0x1234, "after the map")
+                );
+            } else {
+                assert!(
+                    codec::seek_marker(&frame).is_err(),
+                    "v{version} cut at {end}"
+                );
+                assert!(pluck!(codec, &frame, stamp, marker).is_err());
+            }
             if end < stamp_end {
                 assert!(codec::seek_stamp(&frame).is_err());
             } else {
@@ -105,12 +113,12 @@ fn truncated_fixed_block_and_seek_prefixes_return_errors() {
 #[test]
 fn discarded_array_length_is_checked_before_advancing() {
     let mut payload = payload(1, &[]);
-    // The empty blob follows the fixed block. The retired array is next.
-    let retired_len = 8 + 1;
+    // The retired array comes last within the seekable variable group.
+    let retired_len = payload.len() - 1;
     let mut invalid_len = Vec::new();
     write_varint64(&mut invalid_len, u64::MAX);
     payload.splice(retired_len..retired_len + 1, invalid_len);
     let frame = envelope(1, &payload);
     assert!(matches!(codec::decode(&frame), Err(Error::InvalidLength)));
-    assert!(codec::seek_marker(&frame).is_err());
+    assert_eq!(codec::seek_marker(&frame).unwrap(), "after the map");
 }

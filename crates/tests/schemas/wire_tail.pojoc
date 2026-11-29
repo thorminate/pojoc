@@ -1,0 +1,26 @@
+schema WireTail {
+  version 1 {
+    fields {
+      id: seekable u8
+      text: string
+      bytes: [u8]
+      numbers: [u16]
+      words: [string]?
+    }
+  }
+  version 2 {
+    diff {
+      ~ text -> title: seekable string
+      + flag: bool = false
+    }
+  }
+  version 3 {
+    diff {
+      ~ bytes: seekable [u8]
+      - flag
+    }
+  }
+  version 4 {
+    diff { ~ numbers: seekable [u16] }
+  }
+}

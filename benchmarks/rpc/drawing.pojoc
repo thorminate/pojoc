@@ -1,0 +1,5 @@
+schema Drawing {
+  version 1 {
+    fields { dataUrl: string }
+  }
+}

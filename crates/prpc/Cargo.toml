@@ -1,0 +1,22 @@
+[package]
+name = "pojoc-prpc"
+description = "pRPC v1 WebSocket client and server for Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+tls = ["dep:rustls", "dep:webpki-roots", "tokio-tungstenite/rustls-tls-webpki-roots"]
+
+[dependencies]
+bytes = "1"
+futures-util = { version = "0.3", features = ["sink"] }
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
+thiserror.workspace = true
+tokio = { version = "1", features = ["io-util", "net", "rt", "sync", "time", "macros"] }
+tokio-tungstenite = "0.30"
+webpki-roots = { version = "0.26", optional = true }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread"] }

@@ -6,6 +6,7 @@ schema ReadableLongWireEvent {
     }
     fields {
       constructor: u8 = 7
+      __proto__: str = "own field"
       description: str = "hello"
       events: map<string, ALongNestedTypeNameThatShouldStillBeReadableInGeneratedTypeScript> = {}
       maybe: ALongNestedTypeNameThatShouldStillBeReadableInGeneratedTypeScript?
