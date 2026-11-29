@@ -8,6 +8,11 @@ Pojoc generates Rust and TypeScript codecs for a compact binary format.
 Write a `.pojoc` schema once and use it to pass messages between both
 languages.
 
+pRPC uses those codecs for typed calls and server push over a persistent
+WebSocket. Generate Rust or TypeScript service bindings from a `.prpc`
+definition. Peers negotiate request and reply schema versions per method.
+[Rust guide](crates/prpc/README.md) · [TypeScript guide](packages/prpc/README.md)
+
 When your needs change, you can remove, typecast,
 add and rename fields, and the generated decoder will be able to read messages
 written by earlier versions and automagically upgrade the data to the latest
@@ -71,6 +76,41 @@ uses the median request rate across runs and the mean uncompressed response
 size from the Rust service. [TypeScript benchmarks](crates/tests/typescript/README.md)
 · [Rust benchmarks](crates/tests/benches/)
 
+## pRPC benchmarks
+
+Two persistent clients use the same in-memory handlers on loopback. Settings and
+drawing calls finish when the caller has its reply and the other client has
+received the update. Each cell shows median completion time and total TCP
+payload bytes across both clients, including protocol framing. Connection
+setup and TCP/IP headers are excluded.
+
+### Node.js
+
+One run on a Cortex-A76 with Node 25.2.1, after warmup, with 3,000 samples per
+workload and transport. The gRPC baseline uses a bidirectional stream.
+
+| Workload | pRPC | gRPC | Socket.IO | Deepkit |
+| --- | ---: | ---: | ---: | ---: |
+| Settings update + push | 0.242 ms · 24 B | 0.301 ms · 64 B | 0.284 ms · 166 B | 0.309 ms · 238 B |
+| 6.4 KB drawing + push | 0.359 ms · 12,868 B | 0.348 ms · 12,908 B | 0.427 ms · 12,966 B | 0.518 ms · 13,060 B |
+| Recovery snapshot | 0.204 ms · 6,449 B | 0.223 ms · 6,472 B | 0.235 ms · 6,537 B | 0.256 ms · 6,604 B |
+
+[Run the Node.js RPC comparison](benchmarks/README.md#rpc-transports), including
+the 4 KiB/s link simulation.
+
+### Rust
+
+One run on the same Cortex-A76 with Rust 1.96.0 and Tonic 0.14.9, after warmup,
+with 4,000 samples per workload and transport.
+
+| Workload | pRPC | gRPC (Tonic) |
+| --- | ---: | ---: |
+| Settings update + push | 78.0 µs · 24 B | 101.4 µs · 60 B |
+| 6.4 KB drawing + push | 76.6 µs · 12,868 B | 78.5 µs · 12,908 B |
+| Recovery snapshot | 48.2 µs · 6,449 B | 59.2 µs · 6,470 B |
+
+[Run the Rust RPC comparison](benchmarks/README.md#rust-rpc-transports).
+
 ## Installation
 
 The Rust and TypeScript examples use `schemas/player.pojoc`.
@@ -132,6 +172,6 @@ round-trip example, and the available generation options.
 
 - [Schema language and examples](docs/schema.md)
 - [pRPC for Rust](crates/prpc/README.md) and [TypeScript](packages/prpc/README.md)
-- [Run the TypeScript codec and RPC comparisons](benchmarks/README.md)
+- [Run the codec and RPC comparisons](benchmarks/README.md)
 
 Pojoc is licensed under the [MIT License](LICENSE).
