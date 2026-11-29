@@ -103,16 +103,16 @@ the 4 KiB/s link simulation.
 ### Rust
 
 Four runs on the same machine with Rust 1.96.0 and Tonic 0.14.9, with 4,000
-samples per workload and transport in each run after warmup. pRPC uses
-`DirectClient` with one outstanding call per connection. Latencies are the
-median of the four run medians on direct loopback. A separate proxy pass
-counts bytes.
+samples per workload and transport in each run after warmup. Latencies are
+the median of the four run medians on direct loopback. A separate proxy pass
+counts bytes. Settings and drawing were close enough that the lead changed
+between runs.
 
 | Workload | pRPC | gRPC (Tonic) |
 | --- | ---: | ---: |
-| Small schema | 86 µs · 24 B | 99 µs · 60 B |
-| 6.4 KB upload + push | 100 µs · 12,868 B | 114 µs · 12,908 B |
-| 6.4 KB reply | 81 µs · 6,449 B | 104 µs · 6,470 B |
+| Small schema | 106 µs · 24 B | 107 µs · 60 B |
+| 6.4 KB upload + push | 130 µs · 12,868 B | 131 µs · 12,908 B |
+| 6.4 KB reply | 106 µs · 6,449 B | 116 µs · 6,470 B |
 
 [Run the Rust RPC comparison](benchmarks/README.md#rust-rpc-transports).
 

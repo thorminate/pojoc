@@ -1,87 +1,12 @@
 use futures_util::{SinkExt, StreamExt};
 use pojoc_prpc::{
-    Client, ClientOptions, DirectClient, DirectClientOptions, Error, Method, PayloadBuffer, Server,
-    ServerOptions, Versions,
+    Client, ClientOptions, Error, Method, PayloadBuffer, Server, ServerOptions, Versions,
 };
 use tokio::{
     net::TcpListener,
     sync::{Notify, mpsc},
 };
 use tokio_tungstenite::{connect_async, tungstenite::Message};
-
-#[tokio::test]
-async fn direct_client_queues_events_and_closes_on_cancellation() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accepted = Arc::new(Notify::new());
-    let task = tokio::spawn({
-        let accepted = accepted.clone();
-        async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let mut socket = tokio_tungstenite::accept_hdr_async(
-                stream,
-                |_: &tokio_tungstenite::tungstenite::handshake::server::Request,
-                 mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
-                    response
-                        .headers_mut()
-                        .insert("sec-websocket-protocol", "prpc.events".parse().unwrap());
-                    Ok(response)
-                },
-            )
-            .await
-            .unwrap();
-            assert_eq!(
-                socket.next().await.unwrap().unwrap().into_data(),
-                &[0, 1, 1, 2][..]
-            );
-            socket
-                .send(Message::Binary(vec![1, 1, 1, 2].into()))
-                .await
-                .unwrap();
-            assert_eq!(
-                socket.next().await.unwrap().unwrap().into_data(),
-                &[2, 0, 1, 42][..]
-            );
-            for frame in [vec![5, 7, 10], vec![5, 8, 11], vec![3, 1, 42]] {
-                socket.send(Message::Binary(frame.into())).await.unwrap();
-            }
-            assert_eq!(
-                socket.next().await.unwrap().unwrap().into_data(),
-                &[2, 0, 2][..]
-            );
-            accepted.notify_one();
-            assert!(socket.next().await.is_none_or(|frame| frame.is_err()));
-        }
-    });
-    let mut client = DirectClient::connect(
-        format!("ws://{addr}/echo"),
-        &[Method::new(0, &[1], &[2]).unwrap()],
-        DirectClientOptions {
-            events: true,
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    let reply = client.call(0, |_| Ok(vec![42])).await.unwrap();
-    assert_eq!(reply.version, 2);
-    assert_eq!(reply.payload.as_ref(), &[42]);
-    for (id, payload) in [(7, 10), (8, 11)] {
-        let event = client.next_event().await.unwrap();
-        assert_eq!(event.id, id);
-        assert_eq!(event.payload.as_ref(), &[payload]);
-    }
-    tokio::select! {
-        biased;
-        _ = accepted.notified() => {}
-        _ = client.call(0, |_| Ok(Vec::new())) => panic!("server should not reply"),
-    }
-    assert!(matches!(
-        client.call(0, |_| Ok(Vec::new())).await,
-        Err(Error::Closed)
-    ));
-    task.await.unwrap();
-}
 
 #[tokio::test]
 async fn multiplexes_calls_and_delivers_events() {

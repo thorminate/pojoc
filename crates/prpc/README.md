@@ -100,13 +100,6 @@ the encoder stops the call before queueing it. Share the client with
 `Arc<Client>` to issue calls from multiple tasks. Call `close` to initiate
 shutdown and await `closed` to observe the session ending.
 
-### One call at a time
-
-Use `DirectClient` with `DirectClientOptions` for a connection owned by a
-single task. Its `call` and `call_buffered` methods take `&mut self` and drive
-the WebSocket in the calling task. Set `events: true` to subscribe and poll
-`next_event` while idle. A canceled or timed-out call closes the connection.
-
 ### Writing directly into the frame
 
 For larger payloads, use `Client::call_buffered`, `Server::serve_buffered`,

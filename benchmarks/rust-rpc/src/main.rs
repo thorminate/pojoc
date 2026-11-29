@@ -207,10 +207,6 @@ async fn main() -> Result<()> {
         }
         report.insert(name.into(), results.into());
     }
-    for session in direct.into_iter().chain(proxied) {
-        session.teacher.close().await?;
-        session.student.close().await?;
-    }
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({

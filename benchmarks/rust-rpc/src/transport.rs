@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use pojoc_prpc::{DirectClient, DirectClientOptions, Error, PayloadBuffer, Server, ServerOptions};
+use pojoc_prpc::{Client, ClientOptions, Error, PayloadBuffer, Server, ServerOptions};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -184,8 +184,9 @@ pub enum Kind {
 
 pub enum Session {
     Prpc {
-        client: DirectClient,
+        client: Client,
         buffered: bool,
+        updates: mpsc::Receiver<pojoc_prpc::Event>,
     },
     Grpc {
         tx: mpsc::Sender<pb::Request>,
@@ -198,17 +199,24 @@ impl Session {
     async fn connect(kind: &Kind, addr: SocketAddr, buffered: bool) -> Result<Self> {
         match kind {
             Kind::Prpc => {
-                let client = DirectClient::connect(
+                let (tx, updates) = mpsc::channel(16);
+                let client = Client::connect(
                     format!("ws://{addr}/board"),
                     &methods(),
-                    DirectClientOptions {
+                    ClientOptions {
                         body_limit: BODY_LIMIT,
-                        events: true,
+                        on_event: Some(Box::new(move |event| {
+                            tx.try_send(event).expect("one pending event")
+                        })),
                         ..Default::default()
                     },
                 )
                 .await?;
-                Ok(Self::Prpc { client, buffered })
+                Ok(Self::Prpc {
+                    client,
+                    buffered,
+                    updates,
+                })
             }
             Kind::Grpc => {
                 let channel = tonic::transport::Endpoint::from_shared(format!("http://{addr}"))?
@@ -231,7 +239,9 @@ impl Session {
 
     pub async fn call(&mut self, method: Method) -> Result<Message> {
         match self {
-            Self::Prpc { client, buffered } => {
+            Self::Prpc {
+                client, buffered, ..
+            } => {
                 let id = match method {
                     Method::Settings(_) => 0,
                     Method::Submit(_) => 1,
@@ -274,8 +284,8 @@ impl Session {
 
     pub async fn event(&mut self, start: Instant) -> Result<(Message, Duration)> {
         let value = match self {
-            Self::Prpc { client, .. } => {
-                let event = client.next_event().await?;
+            Self::Prpc { updates, .. } => {
+                let event = updates.recv().await.ok_or("pRPC event channel closed")?;
                 codec::read_message(event.id, true, &event.payload)?
             }
             Self::Grpc { rx, .. } => {
@@ -285,13 +295,6 @@ impl Session {
             }
         };
         Ok((value, start.elapsed()))
-    }
-
-    pub async fn close(self) -> Result<()> {
-        if let Self::Prpc { client, .. } = self {
-            client.close().await?;
-        }
-        Ok(())
     }
 }
 

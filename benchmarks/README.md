@@ -94,10 +94,8 @@ cargo run --locked --release --manifest-path benchmarks/rust-rpc/Cargo.toml
 
 This runner uses `pojoc-prpc` and Tonic with the same schemas and in-memory
 workloads as the RPC suite above. Both clients and servers use Rust, with
-two persistent connections per transport on loopback. The pRPC client uses
-`DirectClient` and the Tonic client uses a bidirectional stream. Each
-settings or drawing sample waits for the caller's reply and the other
-peer's update.
+two persistent connections per transport on loopback. Each settings or
+drawing sample waits for the caller's reply and the other peer's update.
 The JSON reports median and p95 completion latency in nanoseconds and median
 peer delivery latency on direct loopback connections. A separate pass replays
 the same workload through a TCP proxy to count median payload bytes. TCP/IP
