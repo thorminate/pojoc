@@ -8,5 +8,5 @@
     "rootDir": ".build",
     "outDir": "dist"
   },
-  "files": [".build/index.ts", ".build/compiler.ts"]
+  "files": [".build/v1.ts", ".build/v1-node.ts", ".build/v1-bun.ts"]
 }

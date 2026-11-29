@@ -3,8 +3,10 @@
 
 const { spawnSync } = require("node:child_process");
 const { constants } = require("node:os");
+const { basename } = require("node:path");
 const { name, optionalDependencies } = require("./package.json");
 
+const command = basename(__filename, ".cjs");
 const platform = `${process.platform}-${process.arch}`;
 const binaryPackage = `${name}-${platform}`;
 if (!Object.hasOwn(optionalDependencies, binaryPackage)) {
@@ -14,7 +16,7 @@ if (!Object.hasOwn(optionalDependencies, binaryPackage)) {
 
 let executable;
 try {
-  const filename = process.platform === "win32" ? "pojoc.exe" : "pojoc";
+  const filename = process.platform === "win32" ? command + ".exe" : command;
   executable = require.resolve(`${binaryPackage}/bin/${filename}`);
 } catch (error) {
   if (error.code !== "MODULE_NOT_FOUND") throw error;
@@ -24,7 +26,7 @@ try {
 
 const result = spawnSync(executable, process.argv.slice(2), { stdio: "inherit" });
 if (result.error) {
-  console.error(`Could not launch Pojoc: ${result.error.message}`);
+  console.error(`Could not launch ${command}: ${result.error.message}`);
   process.exitCode = 1;
 } else {
   const signal = result.signal && constants.signals[result.signal];

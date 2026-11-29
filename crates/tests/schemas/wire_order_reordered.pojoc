@@ -1,0 +1,31 @@
+schema WireOrderReordered {
+  version 1 {
+    type Row {
+      a: string?
+      first: u16
+      z: string?
+    }
+    fields {
+      category: seekable string?
+      id: u8
+      label: seekable string
+      note: string?
+      rows: [Row]
+    }
+  }
+  version 2 {
+    type Row extends Row@1 { ~ a -> zz }
+    diff {
+      ~ note -> comment
+      ~ rows: [Row]
+      + flag: bool = false
+    }
+  }
+  version 3 {
+    type Row extends Row@2 { + a: string? }
+    diff {
+      + note: string?
+      ~ rows: [Row]
+    }
+  }
+}

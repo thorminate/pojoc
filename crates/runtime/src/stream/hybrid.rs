@@ -14,7 +14,13 @@ pub enum StreamSpan {
     Fixed(usize),
     LengthPrefixed(usize),
     Varint,
-    Array(usize, usize, bool),
+    Array {
+        slot: usize,
+        width: usize,
+        folded: bool,
+        reply_folded: bool,
+        preserve_prefix: bool,
+    },
 }
 
 pub struct HybridLayout {
@@ -83,6 +89,7 @@ fn append_field(
 struct StreamArray {
     data: Vec<u8>,
     len: usize,
+    present: bool,
     padding: usize,
 }
 
@@ -118,7 +125,7 @@ pub struct HybridStream {
     fields: Vec<u8>,
     arrays: Vec<StreamArray>,
     array_length: Vec<u8>,
-    insertions: Vec<(usize, usize)>,
+    insertions: Vec<(usize, usize, usize)>,
 }
 
 impl HybridStream {
@@ -129,7 +136,7 @@ impl HybridStream {
     ) -> io::Result<()> {
         self.fields.clear();
         for array in &mut self.arrays {
-            array.len = 0;
+            array.present = false;
         }
         if layout.interned {
             let (raw, len) = wire_varint(frame)?;
@@ -154,10 +161,18 @@ impl HybridStream {
                     let (raw, len) = wire_varint(frame)?;
                     self.fields.extend_from_slice(&raw[..len]);
                 }
-                StreamSpan::Array(slot, width, lazy) => {
-                    self.read_array(frame, slot, width, lazy)?;
+                StreamSpan::Array {
+                    slot,
+                    width,
+                    folded,
+                    reply_folded,
+                    preserve_prefix,
+                } => {
+                    self.read_array(frame, slot, width, folded, reply_folded, preserve_prefix)?;
                     // The slice codec handles upgrades with an empty array in this slot.
-                    self.fields.push(0);
+                    if !folded {
+                        self.fields.push(0);
+                    }
                 }
             }
         }
@@ -170,13 +185,29 @@ impl HybridStream {
         frame: &mut io::Take<&mut impl BufRead>,
         slot: usize,
         width: usize,
-        lazy: bool,
+        folded: bool,
+        reply_folded: bool,
+        preserve_prefix: bool,
     ) -> io::Result<()> {
-        let (raw, len) = wire_varint(frame)?;
-        let count = read_array_len(&raw[..len], &mut 0).map_err(codec_error)?;
+        let (raw, len) = if folded {
+            ([0; 10], 0)
+        } else {
+            wire_varint(frame)?
+        };
+        let count = if folded {
+            let bytes = frame.limit() as usize;
+            if !bytes.is_multiple_of(width) {
+                return Err(codec_error(Error::InvalidLength));
+            }
+            bytes / width
+        } else {
+            read_array_len(&raw[..len], &mut 0).map_err(codec_error)?
+        };
         let bytes = array_bytes(count, width).map_err(codec_error)?;
         require_bytes(frame, bytes)?;
-        let length = if lazy {
+        let length = if reply_folded {
+            &[][..]
+        } else if preserve_prefix && !folded {
             &raw[..len]
         } else {
             self.array_length.clear();
@@ -188,6 +219,7 @@ impl HybridStream {
         }
         let array = &mut self.arrays[slot];
         array.len = length.len() + bytes;
+        array.present = true;
         const METADATA_ROOM: usize = 1024;
         array.padding =
             if array.len >= METADATA_ROOM && array.len.checked_add(2 * METADATA_ROOM).is_some() {
@@ -233,16 +265,18 @@ impl HybridStream {
                     skip_varint64(reply, &mut pos)?;
                     continue;
                 }
-                StreamSpan::Array(slot, _, _) => {
+                StreamSpan::Array { slot, folded, .. } => {
                     let start = pos;
                     let array = self.arrays.get(slot).ok_or(Error::InvalidLength)?;
-                    if array.len == 0 || read_u8(reply, &mut pos)? != 0 {
+                    if !array.present || (!folded && read_u8(reply, &mut pos)? != 0) {
                         return Err(Error::InvalidLength);
                     }
-                    payload_len = payload_len
-                        .checked_add(array.len - 1)
+                    let placeholder = pos - start;
+                    payload_len = (payload_len - placeholder)
+                        .checked_add(array.len)
                         .ok_or(Error::InvalidLength)?;
-                    self.insertions.push((start - payload_start, slot));
+                    self.insertions
+                        .push((start - payload_start, slot, placeholder));
                     continue;
                 }
             };
@@ -281,15 +315,15 @@ impl HybridStream {
             return output.write_all(reply);
         }
         let mut pos = 0;
-        for (index, &(relative, slot)) in self.insertions.iter().enumerate() {
+        for (index, &(relative, slot, placeholder)) in self.insertions.iter().enumerate() {
             let offset = payload_start + relative;
             let suffix = if index + 1 == self.insertions.len() {
-                &reply[offset + 1..]
+                &reply[offset + placeholder..]
             } else {
                 &[]
             };
             self.arrays[slot].write(output, &reply[pos..offset], suffix)?;
-            pos = offset + 1;
+            pos = offset + placeholder;
         }
         Ok(())
     }

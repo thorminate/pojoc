@@ -4,7 +4,8 @@ use pojoc_tests::{
     pojoc_constraints as constraints, pojoc_edge as edge, pojoc_fixed_envelope as envelope,
     pojoc_import_root as imports, pojoc_interning as intern, pojoc_nested_pluck as nested,
     pojoc_player as player, pojoc_recursive as recursive, pojoc_seek_retype as retype,
-    pojoc_typescript_fixed_records as fixed,
+    pojoc_typescript_fixed_records as fixed, pojoc_wire_tail as tail,
+    pojoc_wire_tail_union as tail_union,
 };
 use std::{env, fs, path::Path};
 
@@ -31,6 +32,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("usage: typescript_fixtures OUTPUT_DIR")?;
     let dir = Path::new(&dir);
     fs::create_dir_all(dir)?;
+
+    let folded = tail::WireTail {
+        id: 7,
+        title: "é",
+        bytes: [4, 5].into_iter().collect(),
+        numbers: [0x1234, 0x5678].into_iter().collect(),
+        words: Some(["x", ""].into_iter().collect()),
+    };
+    fixtures(dir, "wire_tail", 1..=4, |buf, v| {
+        tail::encode_for_version(buf, &folded, v)
+    })?;
+    let union = tail_union::WireTailUnion {
+        choice: tail_union::Value::Row(tail_union::Row {
+            words: ["a", "é"],
+            flag: true,
+            tag: 9,
+        }),
+        inline_row: tail_union::Row {
+            words: ["a", "é"],
+            flag: true,
+            tag: 9,
+        },
+        tail: [9].into_iter().collect(),
+    };
+    fixtures(dir, "wire_tail_union", 1..=2, |buf, v| {
+        tail_union::encode_for_version(buf, &union, v)
+    })?;
 
     let player = player::Player {
         player_id: 17.0,

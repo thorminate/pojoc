@@ -1,0 +1,9 @@
+schema TenantUserQuery {
+  version 1 {
+    fields {
+      tenant_id: string(min: 1, max: 32)
+      offset: u32 = 0
+      limit: u8(min: 1, max: 32) = 10
+    }
+  }
+}

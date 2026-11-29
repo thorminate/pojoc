@@ -1,0 +1,11 @@
+schema Batch {
+  version 1 {
+    type Player {
+      id: u32
+      name: string
+    }
+    fields {
+      rows: [Player]
+    }
+  }
+}

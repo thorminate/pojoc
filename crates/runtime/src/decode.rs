@@ -185,6 +185,101 @@ pub fn read_string<'a>(buf: &'a [u8], pos: &mut usize) -> PojocResult<&'a str> {
 }
 
 #[inline]
+pub fn read_tail_string<'a>(buf: &'a [u8], pos: &mut usize) -> PojocResult<&'a str> {
+    let bytes = buf.get(*pos..).ok_or(Error::UnexpectedEof)?;
+    *pos = buf.len();
+    simdutf8::basic::from_utf8(bytes).map_err(|_| Error::InvalidLength)
+}
+
+#[inline]
+pub fn tail_array_count(buf: &[u8], pos: usize, width: usize) -> PojocResult<usize> {
+    let bytes = buf.len().checked_sub(pos).ok_or(Error::UnexpectedEof)?;
+    if width == 0 || !bytes.is_multiple_of(width) {
+        return Err(Error::InvalidLength);
+    }
+    Ok(bytes / width)
+}
+
+pub fn check_object_count(count: usize) -> PojocResult<()> {
+    if count > 16_777_216 {
+        return Err(Error::InvalidLength);
+    }
+    Ok(())
+}
+
+pub fn tail_strings_count(
+    buf: &[u8],
+    pos: &mut usize,
+    fixed_count: Option<usize>,
+) -> PojocResult<usize> {
+    let count = match fixed_count {
+        Some(count) => count,
+        None => read_array_len(buf, pos)?,
+    };
+    check_object_count(count)?;
+    let remaining = buf.len().checked_sub(*pos).ok_or(Error::UnexpectedEof)?;
+    if count.saturating_sub(1) > remaining {
+        return Err(Error::UnexpectedEof);
+    }
+    if count == 0 && remaining != 0 {
+        return Err(Error::InvalidLength);
+    }
+    Ok(count)
+}
+
+pub fn read_tail_strings<'a>(
+    buf: &'a [u8],
+    pos: &mut usize,
+) -> PojocResult<crate::PojocVec<&'a str>> {
+    let count = tail_strings_count(buf, pos, None)?;
+    read_tail_strings_count(buf, pos, count)
+}
+
+/// Read a folded string array after validating its count with `tail_strings_count`.
+pub fn read_tail_strings_count<'a>(
+    buf: &'a [u8],
+    pos: &mut usize,
+    count: usize,
+) -> PojocResult<crate::PojocVec<&'a str>> {
+    let mut values = crate::PojocVec::new();
+    for _ in 0..count.saturating_sub(1) {
+        values.push(read_string(buf, pos)?);
+    }
+    if count != 0 {
+        values.push(read_tail_string(buf, pos)?);
+    }
+    Ok(values)
+}
+
+pub fn read_fixed_tail_strings<'a, const N: usize>(
+    buf: &'a [u8],
+    pos: &mut usize,
+) -> PojocResult<[&'a str; N]> {
+    tail_strings_count(buf, pos, Some(N))?;
+    let mut values = [""; N];
+    if let Some((last, prefix)) = values.split_last_mut() {
+        for value in prefix {
+            *value = read_string(buf, pos)?;
+        }
+        *last = read_tail_string(buf, pos)?;
+    }
+    Ok(values)
+}
+
+pub fn skip_tail_strings(
+    buf: &[u8],
+    pos: &mut usize,
+    fixed_count: Option<usize>,
+) -> PojocResult<()> {
+    let count = tail_strings_count(buf, pos, fixed_count)?;
+    for _ in 0..count.saturating_sub(1) {
+        skip_string(buf, pos)?;
+    }
+    *pos = buf.len();
+    Ok(())
+}
+
+#[inline]
 pub fn read_array_len(buf: &[u8], pos: &mut usize) -> PojocResult<usize> {
     usize::try_from(read_varint64(buf, pos)?).map_err(|_| Error::InvalidLength)
 }
@@ -229,6 +324,24 @@ pub fn read_pod_array<T: WireScalar>(
     pos: &mut usize,
 ) -> PojocResult<crate::PojocVec<T>> {
     let n = read_array_len(buf, pos)?;
+    read_pod_array_count(buf, pos, n)
+}
+
+#[inline]
+pub fn read_tail_pod_array<T: WireScalar>(
+    buf: &[u8],
+    pos: &mut usize,
+) -> PojocResult<crate::PojocVec<T>> {
+    let count = tail_array_count(buf, *pos, core::mem::size_of::<T>())?;
+    read_pod_array_count(buf, pos, count)
+}
+
+#[inline]
+pub fn read_pod_array_count<T: WireScalar>(
+    buf: &[u8],
+    pos: &mut usize,
+    n: usize,
+) -> PojocResult<crate::PojocVec<T>> {
     let byte_len = n
         .checked_mul(core::mem::size_of::<T>())
         .ok_or(Error::InvalidLength)?;

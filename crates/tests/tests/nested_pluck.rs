@@ -56,20 +56,16 @@ fn nested_selectors_match_decoding_across_versions() {
                 position.x
             );
             if version == 1 {
-                // Corrupt a batched legacy array length ahead of the target.
+                // Corrupt the first legacy array length after the fixed block.
                 let mut corrupt = data.clone();
                 let envelope = schema::open_envelope(&data, &mut 0).unwrap();
                 let mut pos = 0;
                 schema::runtime::skip_intern_table(envelope.payload, &mut pos).unwrap();
                 schema::runtime::read_u8(envelope.payload, &mut pos).unwrap();
                 schema::runtime::read_u32(envelope.payload, &mut pos).unwrap();
-                schema::runtime::skip_string(envelope.payload, &mut pos).unwrap();
-                schema::runtime::skip_string(envelope.payload, &mut pos).unwrap();
-                corrupt[data.len() - envelope.payload.len() + pos] = 127;
-                assert!(matches!(
-                    pluck!(schema, &corrupt, marker, transform),
-                    Err(schema::runtime::Error::UnexpectedEof)
-                ));
+                let position = data.len() - envelope.payload.len() + pos;
+                corrupt[position..position + 10].fill(0xff);
+                assert!(pluck!(schema, &corrupt, marker, transform).is_err());
             }
 
             let x = value.transform.position.x.to_le_bytes();

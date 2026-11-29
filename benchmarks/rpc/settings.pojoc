@@ -1,0 +1,8 @@
+schema Settings {
+  version 1 {
+    fields {
+      showScore: bool
+      showAnswer: bool
+    }
+  }
+}

@@ -5,7 +5,8 @@
   "scripts": {
     "generate": "node generate.mjs",
     "fixtures": "node fixtures.mjs",
-    "typecheck": "deno check --no-config --node-modules-dir=manual verify.ts benchmark_edge.ts \"generated/*.ts\"",
+    "typecheck": "deno check --no-config --node-modules-dir=manual verify.ts benchmark_edge.ts && npm run typecheck:generated",
+    "typecheck:generated": "deno check --config deno.generated.json --node-modules-dir=manual \"generated/*.ts\" \"generated/node/*.ts\" \"generated/bun/*.ts\" \"generated/compact/*.ts\"",
     "test:node": "node verify.ts",
     "test:bun": "bun run verify.ts",
     "bench:node": "node benchmark.ts",

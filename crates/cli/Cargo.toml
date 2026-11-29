@@ -6,6 +6,7 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 description = "Command-line compiler for .pojoc schema files (`pojoc build` / `pojoc check`)"
+default-run = "pojoc"
 readme = "../../README.md"
 keywords = ["serialization", "encoding", "binary", "schema", "codegen"]
 categories = ["encoding", "compilers", "command-line-utilities"]
@@ -15,7 +16,13 @@ name = "pojoc"
 path = "src/main.rs"
 
 [dependencies]
-pojoc-build = { path = "../build", version = "0.8.2", default-features = false, features = ["serde"] }
+pojoc-build = { path = "../build", version = "0.9.0", default-features = false, features = ["serde"] }
 clap = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 tempfile = "3"
+glob = "0.3"
+regex = "1"
+
+[[bin]]
+name = "prpc"
+path = "src/bin/prpc/main.rs"

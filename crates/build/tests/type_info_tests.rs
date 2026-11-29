@@ -137,8 +137,8 @@ fn type_info_scalar_primitives_have_fixed_or_variable_wire_size() {
 fn type_info_scalar_struct_fallthrough_uses_name_verbatim() {
     let info = type_info(&ResolvedTypeRef::Scalar(id("BoxI32")));
     assert_eq!(info.rust_type, "BoxI32");
-    assert_eq!(info.read_fn, "read_box_i32");
-    assert_eq!(info.write_fn, "write_box_i32");
+    assert_eq!(info.read_fn, "read_box_i32_v1");
+    assert_eq!(info.write_fn, "write_box_i32_v1");
     assert_eq!(info.wire_size, WireSize::Variable);
 }
 
@@ -230,8 +230,8 @@ fn type_info_imported_schema_namespaces_by_alias() {
         version: 2,
     });
     assert_eq!(info.rust_type, "player::Player");
-    assert_eq!(info.read_fn, "player::decode_v2");
-    assert_eq!(info.write_fn, "player::encode_v2");
+    assert_eq!(info.read_fn, "player::decode_inline_v2");
+    assert_eq!(info.write_fn, "player::encode_inline_v2");
 }
 
 #[test]

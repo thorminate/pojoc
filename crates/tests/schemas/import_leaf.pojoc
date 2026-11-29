@@ -10,6 +10,11 @@ schema ImportLeaf {
       Text: string,
     }
 
+    // The importing codec needs Sig but should omit this private, unused type.
+    union Unused {
+      Num: i32,
+    }
+
     fields {
       id: u32 = 0
       count: u8(min: 1, max: 10) = 5

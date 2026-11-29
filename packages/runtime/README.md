@@ -63,7 +63,7 @@ run the generation command from an npm script before type checking or bundling.
 3. `encode` writes the latest version. `decode` reads the version in the
    envelope, runs that version's reader, and returns the current type. The
    compiler emits those functions ahead of time. At runtime they call shared
-   operations such as varint and string decoding from `pojoc/v1/compiler`.
+   operations such as varint and string decoding from the selected runtime entry point.
 
 The [schema reference](../../docs/schema.md) covers TypeScript type mappings,
 defaults, and field access.
@@ -72,10 +72,14 @@ defaults, and field access.
 
 | Option | Effect |
 | --- | --- |
-| `--standalone` | Embed the shared runtime in the generated module so it can run without the npm package. |
-| `--runtime portable` | Use the portable profile, which is the default for browser and server builds. |
-| `--runtime bun` or `--runtime node` | Enable the specialized writer for supported variable-length layouts. Both profiles currently use the same writer specialization. `--bun` is shorthand for `--runtime bun`. |
+| `--standalone` | Embed the selected runtime helpers so the generated module can run without the npm package. |
+| `--node` | Select `pojoc/v1/node` with 8-byte ASCII blocks for plain string reads and an unrolled writer for specialized varint-only encoders. |
+| `--bun` | Select `pojoc/v1/bun` with a varint32 reader tuned for short spans and an ASCII fast path for plain strings up to 12 bytes. |
+| Neither profile flag | Select the portable profile at `pojoc/v1` for browser and server builds. |
 | `--compact` | Reduce output size by omitting dedicated seeks for historical layouts. Those seeks fall back to decoding. |
+
+Both engine profiles can also enable a specialized encoder for supported layouts.
+All three profiles use the same wire format.
 
 ## Generate from Cargo
 
