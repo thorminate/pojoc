@@ -22,12 +22,12 @@ Mark a field `seekable` to read it straight from the encoded bytes if you need
 to quickly read a field in transit. Use delta encoding for sequences of nearby
 integers or interning to store repeated strings once per message.
 
-## 2.8× faster decoding than protobuf.js · 1.4× faster round trips than Cap’n Proto
+## 2.1× faster decoding than protobuf.js · 1.7× faster round trips than Cap’n Proto
 
 | In-memory benchmark                                         |                Pojoc |                       Baseline |
 |-------------------------------------------------------------|---------------------:|-------------------------------:|
-| Bun · Decode a 128-record directory page                    | **16.05 µs** · 62k/s | protobuf.js · 45.19 µs · 22k/s |
-| Rust · Build, serialize, and read a populated player record |          **0.98 µs** |          Cap’n Proto · 1.35 µs |
+| Bun · Decode a 128-record directory page                    | **22.84 µs** · 44k/s | protobuf.js · 47.82 µs · 21k/s |
+| Rust · Build, serialize, and read a populated player record |          **0.79 µs** |          Cap’n Proto · 1.32 µs |
 
 The directory entries contain an ID, name, region, role, level, active flag,
 and optional note. The player record has inventory, flags, and a nested
@@ -42,9 +42,9 @@ Cap’n Proto. The table shows median times on Node 26.13.1 and Bun 1.3.12.
 
 | Field                         | Pojoc, Node / Bun | FlatBuffers, Node / Bun | Cap’n Proto, Node / Bun |
 |-------------------------------|------------------:|------------------------:|------------------------:|
-| Fixed `id`                    |    **22 / 25 ns** |              63 / 40 ns |          56.8 / 16.8 µs |
-| Nested `transform.position.x` |    **30 / 30 ns** |              94 / 72 ns |          35.6 / 17.0 µs |
-| String `label`                |  **140 / 126 ns** |            185 / 162 ns |          36.0 / 17.8 µs |
+| Fixed `id`                    |    **36 / 29 ns** |              93 / 42 ns |          90.5 / 26.4 µs |
+| Nested `transform.position.x` |    **45 / 52 ns** |            161 / 100 ns |          86.1 / 29.9 µs |
+| String `label`                |  **203 / 175 ns** |            271 / 228 ns |          58.6 / 31.9 µs |
 
 The Cap’n Proto times include the segment copies `capnp-es` 0.0.17 makes
 when it opens a message.
@@ -59,21 +59,22 @@ service through a Bun gateway. All requests ran over loopback HTTP.
 
 | Transport | Requests/s | p95 latency | Reply body |
 | --- | ---: | ---: | ---: |
-| **Pojoc** | **18.6k** | **1.93 ms** | **4.42 KB** |
-| Protobuf | 14.3k | 2.22 ms | 7.15 KB |
-| JSON | 2.18k | 9.12 ms | 15.5 KB |
-| GraphQL | 1.61k | 15.49 ms | 15.5 KB |
+| **Pojoc** | **12.0k** | **1.91 ms** | **4.42 KB** |
+| Protobuf | 8.14k | 3.72 ms | 7.15 KB |
+| JSON | 1.24k | 16.74 ms | 15.5 KB |
+| GraphQL | 972 | 26.36 ms | 15.5 KB |
 
-At a simulated **4 KiB/s** between client and gateway, the same page took
-**1.11 s** with Pojoc, **1.78 s** with Protobuf, and **3.82 s** with JSON.
-With gzip, those times were **396 ms**, **454 ms**, and **465 ms**.
+At a simulated **4 KiB/s** between client and gateway, median page latency
+was **1.11 s** with Pojoc, **1.77 s** with Protobuf, and **3.81 s** with JSON.
+With gzip, those times were **385 ms**, **456 ms**, and **451 ms**.
 
-Pojoc and Protobuf each handled about **23k requests/s** in the single-record
-HTTP test.
+In the single-record HTTP test, Pojoc handled **12.7k requests/s** and Protobuf
+handled **9.55k requests/s**.
 
-The HTTP tests ran on a Ryzen 7 5800X3D with Bun 1.3.12 and Rust 1.96. The table
-uses the median request rate across runs and the mean uncompressed response
-size from the Rust service. [TypeScript benchmarks](crates/tests/typescript/README.md)
+The HTTP tests ran on Windows with a Ryzen 7 5800X3D, Bun 1.3.12, and Rust
+1.96.0. The table uses the median request rate across three runs and the mean
+uncompressed response size from the Rust service.
+[TypeScript benchmarks](crates/tests/typescript/README.md)
 · [Rust benchmarks](crates/tests/benches/)
 
 ## pRPC benchmarks
@@ -86,28 +87,29 @@ Connection setup and TCP/IP headers are excluded.
 
 ### Node.js
 
-One run on a Cortex-A76 with Node 25.2.1, after warmup, with 3,000 samples per
-workload and transport. The gRPC baseline uses a bidirectional stream.
+One run on Windows with a Ryzen 7 5800X3D and Node 26.13.1, after warmup, with
+3,000 samples per workload and transport. The gRPC baseline uses a
+bidirectional stream.
 
 | Workload | pRPC | gRPC | Socket.IO | Deepkit |
 | --- | ---: | ---: | ---: | ---: |
-| Small schema | 0.242 ms · 24 B | 0.301 ms · 64 B | 0.284 ms · 166 B | 0.309 ms · 238 B |
-| 6.4 KB upload + push | 0.359 ms · 12,868 B | 0.348 ms · 12,908 B | 0.427 ms · 12,966 B | 0.518 ms · 13,060 B |
-| 6.4 KB reply | 0.204 ms · 6,449 B | 0.223 ms · 6,472 B | 0.235 ms · 6,537 B | 0.256 ms · 6,604 B |
+| Small schema | 0.207 ms · 24 B | 0.268 ms · 64 B | 0.246 ms · 166 B | 0.247 ms · 238 B |
+| 6.4 KB upload + push | 0.273 ms · 12,868 B | 0.350 ms · 12,908 B | 0.300 ms · 12,966 B | 0.391 ms · 13,060 B |
+| 6.4 KB reply | 0.203 ms · 6,449 B | 0.226 ms · 6,472 B | 0.219 ms · 6,537 B | 0.242 ms · 6,604 B |
 
 [Run the Node.js RPC comparison](benchmarks/README.md#rpc-transports), including
 the 4 KiB/s link simulation.
 
 ### Rust
 
-One run on the same Cortex-A76 with Rust 1.96.0 and Tonic 0.14.9, after warmup,
+One run on the same machine with Rust 1.96.0 and Tonic 0.14.9, after warmup,
 with 4,000 samples per workload and transport.
 
 | Workload | pRPC | gRPC (Tonic) |
 | --- | ---: | ---: |
-| Small schema | 78.0 µs · 24 B | 101.4 µs · 60 B |
-| 6.4 KB upload + push | 76.6 µs · 12,868 B | 78.5 µs · 12,908 B |
-| 6.4 KB reply | 48.2 µs · 6,449 B | 59.2 µs · 6,470 B |
+| Small schema | 176.1 µs · 24 B | 171.6 µs · 60 B |
+| 6.4 KB upload + push | 197.7 µs · 12,868 B | 192.8 µs · 12,908 B |
+| 6.4 KB reply | 173.7 µs · 6,449 B | 189.1 µs · 6,470 B |
 
 [Run the Rust RPC comparison](benchmarks/README.md#rust-rpc-transports).
 
