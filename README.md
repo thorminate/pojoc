@@ -81,9 +81,6 @@ size from the Rust service. [TypeScript benchmarks](crates/tests/typescript/READ
 The benchmark models a classroom app with a teacher and a student connected
 to an in-memory server over loopback:
 
-- **Settings update + push** — The teacher submits two booleans that control
-  whether the student can see their score and the answer. The server
-  acknowledges the call and pushes both flags to the student.
 - **Drawing + push** — The student submits a 6.4 KB drawing as a data URL.
   The server acknowledges the call and forwards the drawing to the teacher.
 - **Recovery snapshot** — The student requests their current state. The server
@@ -101,7 +98,7 @@ workload and transport. The gRPC baseline uses a bidirectional stream.
 
 | Workload | pRPC | gRPC | Socket.IO | Deepkit |
 | --- | ---: | ---: | ---: | ---: |
-| Settings update + push | 0.242 ms · 24 B | 0.301 ms · 64 B | 0.284 ms · 166 B | 0.309 ms · 238 B |
+| Small schema | 0.242 ms · 24 B | 0.301 ms · 64 B | 0.284 ms · 166 B | 0.309 ms · 238 B |
 | 6.4 KB drawing + push | 0.359 ms · 12,868 B | 0.348 ms · 12,908 B | 0.427 ms · 12,966 B | 0.518 ms · 13,060 B |
 | Recovery snapshot | 0.204 ms · 6,449 B | 0.223 ms · 6,472 B | 0.235 ms · 6,537 B | 0.256 ms · 6,604 B |
 
@@ -115,7 +112,7 @@ with 4,000 samples per workload and transport.
 
 | Workload | pRPC | gRPC (Tonic) |
 | --- | ---: | ---: |
-| Settings update + push | 78.0 µs · 24 B | 101.4 µs · 60 B |
+| Small schema | 78.0 µs · 24 B | 101.4 µs · 60 B |
 | 6.4 KB drawing + push | 76.6 µs · 12,868 B | 78.5 µs · 12,908 B |
 | Recovery snapshot | 48.2 µs · 6,449 B | 59.2 µs · 6,470 B |
 
