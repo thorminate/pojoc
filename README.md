@@ -78,14 +78,7 @@ size from the Rust service. [TypeScript benchmarks](crates/tests/typescript/READ
 
 ## pRPC benchmarks
 
-The benchmark models a classroom app with a teacher and a student connected
-to an in-memory server over loopback:
-
-- **Drawing + push** — The student submits a 6.4 KB drawing as a data URL.
-  The server acknowledges the call and forwards the drawing to the teacher.
-- **Recovery snapshot** — The student requests their current state. The server
-  replies with the student ID, both visibility flags, and the latest drawing.
-
+Two persistent clients use the same in-memory handlers over loopback.
 For push workloads, timing ends once the caller gets its acknowledgment and
 the other client gets the update. Each cell shows median completion time and
 total TCP payload bytes across both clients, including protocol framing.
@@ -99,8 +92,8 @@ workload and transport. The gRPC baseline uses a bidirectional stream.
 | Workload | pRPC | gRPC | Socket.IO | Deepkit |
 | --- | ---: | ---: | ---: | ---: |
 | Small schema | 0.242 ms · 24 B | 0.301 ms · 64 B | 0.284 ms · 166 B | 0.309 ms · 238 B |
-| 6.4 KB drawing + push | 0.359 ms · 12,868 B | 0.348 ms · 12,908 B | 0.427 ms · 12,966 B | 0.518 ms · 13,060 B |
-| Recovery snapshot | 0.204 ms · 6,449 B | 0.223 ms · 6,472 B | 0.235 ms · 6,537 B | 0.256 ms · 6,604 B |
+| 6.4 KB upload + push | 0.359 ms · 12,868 B | 0.348 ms · 12,908 B | 0.427 ms · 12,966 B | 0.518 ms · 13,060 B |
+| 6.4 KB reply | 0.204 ms · 6,449 B | 0.223 ms · 6,472 B | 0.235 ms · 6,537 B | 0.256 ms · 6,604 B |
 
 [Run the Node.js RPC comparison](benchmarks/README.md#rpc-transports), including
 the 4 KiB/s link simulation.
@@ -113,8 +106,8 @@ with 4,000 samples per workload and transport.
 | Workload | pRPC | gRPC (Tonic) |
 | --- | ---: | ---: |
 | Small schema | 78.0 µs · 24 B | 101.4 µs · 60 B |
-| 6.4 KB drawing + push | 76.6 µs · 12,868 B | 78.5 µs · 12,908 B |
-| Recovery snapshot | 48.2 µs · 6,449 B | 59.2 µs · 6,470 B |
+| 6.4 KB upload + push | 76.6 µs · 12,868 B | 78.5 µs · 12,908 B |
+| 6.4 KB reply | 48.2 µs · 6,449 B | 59.2 µs · 6,470 B |
 
 [Run the Rust RPC comparison](benchmarks/README.md#rust-rpc-transports).
 
