@@ -4,11 +4,13 @@
 //! The caller supplies a codec for the schema version selected for each direction.
 
 mod client;
+mod direct;
 mod server;
 mod wire;
 
 pub use bytes::Bytes;
 pub use client::{Client, ClientOptions};
+pub use direct::{DirectClient, DirectClientOptions};
 pub use server::{Peer, Request, Server, ServerOptions};
 pub use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 

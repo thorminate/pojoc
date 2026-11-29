@@ -3,10 +3,14 @@ use std::{collections::HashMap, time::Duration};
 use bytes::Bytes;
 use futures_util::SinkExt;
 use tokio::{
+    net::TcpStream,
     sync::{Semaphore, mpsc, oneshot, watch},
     time::timeout,
 };
-use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest, http::HeaderValue};
+use tokio_tungstenite::{
+    MaybeTlsStream, WebSocketStream,
+    tungstenite::{Message, client::IntoClientRequest, http::HeaderValue},
+};
 
 use crate::{
     DEFAULT_BODY_LIMIT, DEFAULT_TIMEOUT, EVENT_PROTOCOL, Error, Event, IN_FLIGHT, Method, Outgoing,
@@ -56,57 +60,14 @@ impl Client {
         methods: &[Method],
         mut options: ClientOptions,
     ) -> Result<Self, Error> {
-        let offered = masks(methods)?;
-        let config = wire::config(options.body_limit)?;
-        let mut request = request.into_client_request()?;
-        let headers = request.headers_mut();
-        if options.on_event.is_some() {
-            headers.insert(
-                "sec-websocket-protocol",
-                HeaderValue::from_static(EVENT_PROTOCOL),
-            );
-        } else {
-            headers.remove("sec-websocket-protocol");
-        }
-        #[cfg(not(feature = "tls"))]
-        let connection = tokio_tungstenite::connect_async_with_config(request, Some(config), true);
-        #[cfg(feature = "tls")]
-        let connection = {
-            let connector = if request.uri().scheme_str() == Some("wss") {
-                use rustls::{ClientConfig, RootCertStore, crypto::ring};
-                use std::sync::Arc;
-                let roots =
-                    RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-                let config =
-                    ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
-                        .with_safe_default_protocol_versions()
-                        .map_err(|_| Error::Configuration("no TLS protocol versions available"))?
-                        .with_root_certificates(roots)
-                        .with_no_client_auth();
-                Some(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
-            } else {
-                None
-            };
-            tokio_tungstenite::connect_async_tls_with_config(request, Some(config), true, connector)
-        };
-        let (mut socket, _) = timeout(options.timeout, connection)
-            .await
-            .map_err(|_| Error::Timeout)??;
-        let selected = timeout(options.timeout, async {
-            socket
-                .send(Message::Binary(wire::handshake(wire::HELLO, &offered)))
-                .await?;
-            wire::check_ready(wire::receive(&mut socket).await?, &offered)
-        })
-        .await
-        .map_err(|_| Error::Timeout)?;
-        let selected = match selected {
-            Ok(versions) => versions,
-            Err(error) => {
-                wire::protocol_close(&mut socket, &error, options.timeout).await;
-                return Err(error);
-            }
-        };
+        let (mut socket, selected) = connect_socket(
+            request,
+            methods,
+            options.body_limit,
+            options.timeout,
+            options.on_event.is_some(),
+        )
+        .await?;
         let (calls, mut queue) = mpsc::channel::<Call>(IN_FLIGHT);
         let (close, mut closing) = watch::channel(false);
         let limit = options.body_limit;
@@ -237,40 +198,85 @@ impl Client {
     }
 }
 
+pub(crate) type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+pub(crate) async fn connect_socket(
+    request: impl IntoClientRequest,
+    methods: &[Method],
+    body_limit: usize,
+    deadline: Duration,
+    events: bool,
+) -> Result<(Socket, Bytes), Error> {
+    let offered = masks(methods)?;
+    let config = wire::config(body_limit)?;
+    let mut request = request.into_client_request()?;
+    let headers = request.headers_mut();
+    if events {
+        headers.insert(
+            "sec-websocket-protocol",
+            HeaderValue::from_static(EVENT_PROTOCOL),
+        );
+    } else {
+        headers.remove("sec-websocket-protocol");
+    }
+    #[cfg(not(feature = "tls"))]
+    let connection = tokio_tungstenite::connect_async_with_config(request, Some(config), true);
+    #[cfg(feature = "tls")]
+    let connection = {
+        let connector = if request.uri().scheme_str() == Some("wss") {
+            use rustls::{ClientConfig, RootCertStore, crypto::ring};
+            use std::sync::Arc;
+            let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let config = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .map_err(|_| Error::Configuration("no TLS protocol versions available"))?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            Some(tokio_tungstenite::Connector::Rustls(Arc::new(config)))
+        } else {
+            None
+        };
+        tokio_tungstenite::connect_async_tls_with_config(request, Some(config), true, connector)
+    };
+    let (mut socket, _) = timeout(deadline, connection)
+        .await
+        .map_err(|_| Error::Timeout)??;
+    let selected = timeout(deadline, async {
+        socket
+            .send(Message::Binary(wire::handshake(wire::HELLO, &offered)))
+            .await?;
+        wire::check_ready(wire::receive(&mut socket).await?, &offered)
+    })
+    .await
+    .map_err(|_| Error::Timeout)?;
+    let selected = match selected {
+        Ok(versions) => versions,
+        Err(error) => {
+            wire::protocol_close(&mut socket, &error, deadline).await;
+            return Err(error);
+        }
+    };
+    Ok((socket, selected))
+}
+
 fn dispatch(
     pending: &mut Pending,
     on_event: &mut Option<Box<dyn FnMut(Event) + Send + 'static>>,
     bytes: Bytes,
     limit: usize,
 ) -> Result<(), Error> {
-    match bytes.as_ref() {
-        [wire::EVENT, id, payload @ ..] if payload.len() <= limit => {
+    match wire::incoming(bytes, limit)? {
+        wire::Incoming::Event(event) => {
             let callback = on_event
                 .as_mut()
                 .ok_or(Error::Protocol("unexpected event"))?;
-            callback(Event {
-                id: *id,
-                payload: bytes.slice(2..),
-            });
+            callback(event);
         }
-        [kind @ (wire::RESULT | wire::FAILURE), body @ ..] => {
-            let (id, offset) = wire::call_id(body)?;
-            let payload = bytes.slice(offset + 1..);
-            if payload.len() > limit {
-                return Err(Error::Protocol("reply exceeds body limit"));
-            }
-            let result = if *kind == wire::FAILURE {
-                let code = std::str::from_utf8(&payload)
-                    .map_err(|_| Error::Protocol("invalid error code"))?;
-                Err(Error::rpc(code))
-            } else {
-                Ok(payload)
-            };
+        wire::Incoming::Reply(id, result) => {
             if let Some(sender) = pending.remove(&id) {
                 let _ = sender.send(result);
             }
         }
-        _ => return Err(Error::Protocol("expected a reply or event")),
     }
     Ok(())
 }

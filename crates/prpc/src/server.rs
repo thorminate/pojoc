@@ -1,4 +1,8 @@
-use std::{collections::HashSet, future::Future, time::Duration};
+use std::{
+    collections::HashSet,
+    future::{Future, poll_fn},
+    time::Duration,
+};
 
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
@@ -222,6 +226,11 @@ impl Server {
             timeout(deadline, socket.send(send(wire::handshake(wire::READY, &versions)))).await.map_err(|_| Error::Timeout)??;
             let mut pending = HashSet::new();
             let mut handlers = FuturesUnordered::new();
+            // Keep the first active handler in the session future. Only
+            // overlapping calls need an allocated FuturesUnordered entry.
+            let primary: Option<F> = None;
+            tokio::pin!(primary);
+            let mut primary_id = None;
 
             loop {
                 let frame = tokio::select! {
@@ -242,22 +251,27 @@ impl Server {
                         } else if let Some(versions) = selected(&versions, *method) {
                             pending.insert(id);
                             let future = handle(Request { method: *method, versions, payload, peer: peer.clone() });
-                            handlers.push(async move { (id, future.await) });
+                            if primary_id.is_none() {
+                                primary.set(Some(future));
+                                primary_id = Some(id);
+                            } else {
+                                handlers.push(async move { (id, future.await) });
+                            }
                             continue;
                         } else {
                             "unsupported_operation"
                         };
                         failure(id, code, peer.limit)
                     }
+                    response = poll_fn(|cx| primary.as_mut().as_pin_mut().unwrap().poll(cx)), if primary_id.is_some() => {
+                        let id = primary_id.take().unwrap();
+                        primary.set(None);
+                        pending.remove(&id);
+                        reply_frame(id, response, peer.limit)
+                    }
                     Some((id, response)) = handlers.next(), if !handlers.is_empty() => {
                         pending.remove(&id);
-                        match response {
-                            Ok(body) if body.len().is_some_and(|len| len <= peer.limit) =>
-                                body.frame(wire::RESULT, None, id),
-                            Ok(_) => failure(id, "invalid_response", peer.limit),
-                            Err(Error::Rpc(code)) => failure(id, &code, peer.limit),
-                            Err(_) => failure(id, "internal_error", peer.limit),
-                        }
+                        reply_frame(id, response, peer.limit)
                     }
                     Some(event) = queued_events.recv() => event,
                 };
@@ -273,6 +287,17 @@ impl Server {
             }
             Ok(never) => Ok(never),
         }
+    }
+}
+
+fn reply_frame(id: u32, response: Result<Outgoing, Error>, limit: usize) -> Bytes {
+    match response {
+        Ok(body) if body.len().is_some_and(|len| len <= limit) => {
+            body.frame(wire::RESULT, None, id)
+        }
+        Ok(_) => failure(id, "invalid_response", limit),
+        Err(Error::Rpc(code)) => failure(id, &code, limit),
+        Err(_) => failure(id, "internal_error", limit),
     }
 }
 

@@ -1,4 +1,4 @@
-use crate::Error;
+use crate::{Error, Event};
 use bytes::{Buf, Bytes};
 use futures_util::{SinkExt, StreamExt};
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -125,6 +125,36 @@ pub(crate) fn call_id(bytes: &[u8]) -> Result<(u32, usize), Error> {
         }
     }
     Err(Error::Protocol("invalid call ID"))
+}
+
+pub(crate) enum Incoming {
+    Reply(u32, Result<Bytes, Error>),
+    Event(Event),
+}
+
+pub(crate) fn incoming(bytes: Bytes, limit: usize) -> Result<Incoming, Error> {
+    match bytes.as_ref() {
+        [EVENT, id, payload @ ..] if payload.len() <= limit => Ok(Incoming::Event(Event {
+            id: *id,
+            payload: bytes.slice(2..),
+        })),
+        [kind @ (RESULT | FAILURE), body @ ..] => {
+            let (id, offset) = call_id(body)?;
+            let payload = bytes.slice(offset + 1..);
+            if payload.len() > limit {
+                return Err(Error::Protocol("reply exceeds body limit"));
+            }
+            let result = if *kind == FAILURE {
+                let code = std::str::from_utf8(&payload)
+                    .map_err(|_| Error::Protocol("invalid error code"))?;
+                Err(Error::rpc(code))
+            } else {
+                Ok(payload)
+            };
+            Ok(Incoming::Reply(id, result))
+        }
+        _ => Err(Error::Protocol("expected a reply or event")),
+    }
 }
 
 pub(crate) async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
