@@ -78,11 +78,21 @@ size from the Rust service. [TypeScript benchmarks](crates/tests/typescript/READ
 
 ## pRPC benchmarks
 
-Two persistent clients use the same in-memory handlers on loopback. Settings and
-drawing calls finish when the caller has its reply and the other client has
-received the update. Each cell shows median completion time and total TCP
-payload bytes across both clients, including protocol framing. Connection
-setup and TCP/IP headers are excluded.
+The benchmark models a classroom app with a teacher and a student connected
+to an in-memory server over loopback:
+
+- **Settings update + push** — The teacher submits two booleans that control
+  whether the student can see their score and the answer. The server
+  acknowledges the call and pushes both flags to the student.
+- **Drawing + push** — The student submits a 6.4 KB drawing as a data URL.
+  The server acknowledges the call and forwards the drawing to the teacher.
+- **Recovery snapshot** — The student requests their current state. The server
+  replies with the student ID, both visibility flags, and the latest drawing.
+
+For push workloads, timing ends once the caller gets its acknowledgment and
+the other client gets the update. Each cell shows median completion time and
+total TCP payload bytes across both clients, including protocol framing.
+Connection setup and TCP/IP headers are excluded.
 
 ### Node.js
 
