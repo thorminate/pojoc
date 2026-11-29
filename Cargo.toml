@@ -3,23 +3,24 @@ resolver = "2"
 members = [
     "crates/tests",
     "crates/build",
-    "crates/build-macros",
-    "crates/compiler",
+    "crates/build/macros",
+    "crates/build/compiler",
     "crates/cli",
     "crates/runtime",
     "crates/lsp",
+    "crates/prpc",
 ]
 
 [workspace.package]
-version = "0.8.2"
+version = "0.9.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/thorminate/pojoc"
 homepage = "https://github.com/thorminate/pojoc"
 
 [workspace.dependencies]
-pojoc-compiler = { path = "crates/compiler", version = "=0.8.2" }
-pojoc-build-macros = { path = "crates/build-macros", version = "=0.8.2" }
+pojoc-compiler = { path = "crates/build/compiler", version = "=0.9.0" }
+pojoc-build-macros = { path = "crates/build/macros", version = "=0.9.0" }
 heck = "0.5.0"
 compact_str = { version = "0.10.0" }
 smallvec = { version = "1.15.1", features = ["union"] }

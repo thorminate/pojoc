@@ -254,7 +254,9 @@ fn the_dispatcher_covers_every_version() {
         }
         "#,
     );
-    let dispatch = extract_fn(&code, "pub fn seek_tag");
+    let seek = extract_fn(&code, "pub fn seek_tag");
+    assert!(seek.contains("__seek_bounded_tag(&envelope)"));
+    let dispatch = extract_fn(&code, "pub fn __seek_bounded_tag");
     for v in 1..=3 {
         assert!(
             dispatch.contains(&format!("{v} => seek_v{v}_tag")),
@@ -600,7 +602,7 @@ fn a_zero_offset_blast_target_emits_no_identity_add() {
           version 1 {
             fields {
               tag: seekable u32 = 0
-              other: u32 = 0
+              zz_other: u32 = 0
             }
           }
         }

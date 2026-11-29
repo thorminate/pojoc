@@ -1,0 +1,11 @@
+import "./settings.pojoc" as Settings
+import "./drawing.pojoc" as Drawing
+import "./recovery.pojoc" as Recovery
+import "./snapshot.pojoc" as Snapshot
+import "./ack.pojoc" as Ack
+
+service Board "/board" {
+  unary settings(Settings) -> Ack = 0
+  unary submit(Drawing) -> Ack = 1
+  unary recover(Recovery) -> Snapshot = 2
+}

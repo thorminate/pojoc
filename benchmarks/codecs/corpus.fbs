@@ -1,0 +1,3 @@
+table Player { id:uint; name:string; }
+table Batch { rows:[Player]; }
+root_type Batch;

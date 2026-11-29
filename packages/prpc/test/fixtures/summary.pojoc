@@ -1,0 +1,13 @@
+schema Summary {
+  version 1 {
+    type Stats { score: seekable u32 }
+    fields {
+      label: seekable string
+      stats: seekable Stats
+      detail: string
+    }
+  }
+  version 2 {
+    diff { + region: seekable string? }
+  }
+}

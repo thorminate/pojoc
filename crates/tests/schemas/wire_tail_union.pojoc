@@ -1,0 +1,28 @@
+schema WireTailUnion {
+  version 1 {
+    type Row {
+      words: [string](2)
+      flag: bool
+    }
+    union Value {
+      Text: string,
+      Row: Row,
+    }
+    fields {
+      choice: Value
+      inline_row: Row
+      tail: [u8]
+    }
+  }
+  version 2 {
+    type Row extends Row@1 {
+      ~ words: seekable [string](2)
+      + tag: u8 = 9
+    }
+    union Value extends Value@1 { + RowV2: Row }
+    diff {
+      ~ choice: Value
+      ~ inline_row: Row
+    }
+  }
+}

@@ -30,6 +30,7 @@ const shared = {
   },
 };
 const optionalDependencies = {};
+const commands = ["pojoc", "prpc"];
 
 async function writeManifest(directory, manifest) {
   await writeFile(join(directory, "package.json"), JSON.stringify(manifest, null, 2) + "\n");
@@ -43,9 +44,11 @@ for (const [platform, target] of Object.entries(targets)) {
   const directory = resolve(output, `cli-${platform}`);
   const bin = join(directory, "bin");
   await mkdir(bin, { recursive: true });
-  const executable = join(bin, `pojoc${extension}`);
-  await copyFile(join(artifacts, `pojoc-${tag}-${target}${extension}`), executable);
-  await chmod(executable, 0o755);
+  for (const command of commands) {
+    const executable = join(bin, `${command}${extension}`);
+    await copyFile(join(artifacts, `${command}-${tag}-${target}${extension}`), executable);
+    await chmod(executable, 0o755);
+  }
   await writeManifest(directory, {
     name,
     ...shared,
@@ -60,13 +63,15 @@ for (const [platform, target] of Object.entries(targets)) {
 
 const directory = resolve(output, "cli");
 await mkdir(directory, { recursive: true });
-await copyFile(new URL("./pojoc.cjs", import.meta.url), join(directory, "pojoc.cjs"));
+for (const command of commands) {
+  await copyFile(new URL("./pojoc.cjs", import.meta.url), join(directory, `${command}.cjs`));
+}
 await copyFile(new URL("./README.md", import.meta.url), join(directory, "README.md"));
 await writeManifest(directory, {
   name: "@pojoc/cli",
   ...shared,
   description: "Native Pojoc schema compiler for Rust and TypeScript",
-  bin: { pojoc: "./pojoc.cjs" },
-  files: ["pojoc.cjs"],
+  bin: Object.fromEntries(commands.map(command => [command, `./${command}.cjs`])),
+  files: commands.map(command => `${command}.cjs`),
   optionalDependencies,
 });

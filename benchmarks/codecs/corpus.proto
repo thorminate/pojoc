@@ -1,0 +1,3 @@
+syntax = "proto3";
+message Player { uint32 id = 1; string name = 2; }
+message Batch { repeated Player rows = 1; }

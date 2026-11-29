@@ -1,0 +1,10 @@
+schema Snapshot {
+  version 1 {
+    fields {
+      studentId: u32
+      showScore: bool
+      showAnswer: bool
+      dataUrl: string
+    }
+  }
+}

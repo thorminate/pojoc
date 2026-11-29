@@ -50,7 +50,7 @@ jobs:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
           version="${RELEASE_TAG#v}"
-          crates=(pojoc pojoc-compiler pojoc-build-macros pojoc-build pojoc-cli)
+          crates=(pojoc pojoc-compiler pojoc-build-macros pojoc-build pojoc-cli pojoc-prpc)
           metadata=$(cargo metadata --locked --no-deps --format-version 1)
           for crate in "${crates[@]}"; do
             actual=$(jq -er --arg name "$crate" '.packages[] | select(.name == $name).version' <<< "$metadata")

@@ -131,5 +131,7 @@ round-trip example, and the available generation options.
 ## Documentation
 
 - [Schema language and examples](docs/schema.md)
+- [pRPC for Rust](crates/prpc/README.md) and [TypeScript](packages/prpc/README.md)
+- [Run the TypeScript codec and RPC comparisons](benchmarks/README.md)
 
 Pojoc is licensed under the [MIT License](LICENSE).

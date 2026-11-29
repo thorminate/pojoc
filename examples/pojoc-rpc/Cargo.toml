@@ -1,0 +1,21 @@
+[package]
+name = "pojoc-rpc-example"
+description = "pRPC interoperability example"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "json", "tokio"] }
+http-body-util = "0.1"
+pojoc = { path = "../../crates/runtime" }
+pojoc-prpc = { path = "../../crates/prpc" }
+reqwest = { version = "0.13", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[build-dependencies]
+pojoc-build = { path = "../../crates/build", default-features = false, features = ["serde"] }

@@ -62,20 +62,3 @@ Quantized Pojoc fields use Protobuf floats holding the same decoded value.
 Delta arrays use their original values, and interned strings are ordinary
 strings. Pojoc's schema constants live outside both messages. Validation,
 historical upgrades, and generated seek methods are specific to Pojoc.
-
-## Wasm SIMD experiment
-
-Build the npm runtime first, then run the delta kernel comparison from the
-repository root. This needs Clang with a wasm32 backend and `wasm-ld`.
-
-```sh
-npm --prefix packages/runtime run build
-node crates/tests/typescript/experiments/delta_simd.mjs
-bun crates/tests/typescript/experiments/delta_simd.mjs
-```
-
-The JavaScript cases allocate a fresh output array. The resident Wasm cases
-reuse input and output in Wasm memory. The copied Wasm cases copy input into
-Wasm and return a fresh output array. The timer excludes module compilation and
-instantiation. The experiment compares different proportions of two-byte
-deltas and checks every kernel against the runtime before timing.

@@ -21,6 +21,13 @@ for (const filename of artifacts) {
   assert.equal(decoded.version, BigInt(version), filename);
   assert.equal(decoded.offset, bytes.length, filename);
   const encoded = codec.encodeForVersion(decoded.value, BigInt(version));
+  const payload = codec.encodePayloadForVersion(decoded.value, BigInt(version));
+  assert.deepEqual(payload, encoded.subarray(encoded.length - payload.length), filename);
+  assert.deepEqual(
+    codec.decodePayloadForVersion(payload, BigInt(version)),
+    codec.decode(Uint8Array.from(bytes)),
+    filename,
+  );
   const mismatch = bytes.findIndex((byte, i) => byte !== encoded[i]);
   assert(
     bytes.length === encoded.length && mismatch === -1,
@@ -70,6 +77,115 @@ for (const filename of artifacts) {
   }
 }
 
+const ordered = await import(new URL("wire_order.ts", dir).href);
+const reordered = await import(new URL("wire_order_reordered.ts", dir).href);
+const orderValue = {
+  id: 7, label: "seek", category: null, comment: "Hej", note: null, flag: false,
+  rows: [{ first: 42, zz: "yes", z: null, a: null }],
+};
+for (const version of [1n, 2n]) {
+  const original = ordered.encodeForVersion(orderValue, version);
+  assert.deepEqual(original, reordered.encodeForVersion(orderValue, version));
+  assert.deepEqual(reordered.decode(original), orderValue);
+  assert.equal(reordered.seek(original, "label"), "seek");
+}
+
+const folded = codecs.get("wire_tail");
+const foldedUnion = codecs.get("wire_tail_union");
+const nodeFolded: typeof import("./generated/node/wire_tail.ts") = await import(
+  new URL("node/wire_tail.ts", dir).href
+);
+const bunFolded: typeof nodeFolded = await import(
+  new URL("bun/wire_tail.ts", dir).href
+);
+for (const version of [1n, 2n, 3n, 4n]) {
+  const bytes = readFileSync(new URL(`wire_tail-${version}.bin`, dir));
+  assert.deepEqual(nodeFolded.decode(bytes), folded.decode(bytes));
+  assert.deepEqual(bunFolded.decode(bytes), folded.decode(bytes));
+  assert.equal(folded.seek(bytes, "title"), "é");
+  assert.deepEqual(Array.from(folded.seek(bytes, "numbers")), [0x1234, 0x5678]);
+  assert.deepEqual(folded.select(["id", "words"])(bytes), { id: 7, words: ["x", ""] });
+  for (const codec of [folded, nodeFolded, bunFolded]) {
+    const keys = ["words", "id", "words"] as ("words" | "id")[];
+    const project = codec.select(keys);
+    keys.length = 0;
+    const stream = Buffer.concat([bytes, bytes]);
+    const result = project(stream, bytes.length);
+    assert.deepEqual(Object.keys(result), ["id", "words"]);
+    assert.deepEqual(result, { id: 7, words: ["x", ""] });
+    assert.deepEqual(project(stream), result);
+  }
+}
+const foldedBytes = (version: number, payload: number[]) =>
+  Uint8Array.of(version, payload.length, 0, 0, 0, ...payload);
+const invalidFoldedString = foldedBytes(1, [0, 7, 0, 0, 0xff]);
+assert.throws(() => folded.decode(invalidFoldedString), TypeError);
+assert.throws(() => nodeFolded.decode(invalidFoldedString), TypeError);
+assert.throws(() => bunFolded.decode(invalidFoldedString), TypeError);
+assert.equal(folded.seek(invalidFoldedString, "id"), 7);
+assert.deepEqual(folded.select(["id"])(invalidFoldedString), { id: 7 });
+const selectEmpty = folded.select([]);
+assert.deepEqual(selectEmpty(invalidFoldedString), {});
+assert.throws(() => selectEmpty(invalidFoldedString.subarray(0, -1)), RangeError);
+for (const frame of [
+  foldedBytes(3, [0, 7, 0, 0, 0xff]),
+  foldedBytes(4, [1, 7, 0, 0, 0, 4]),
+  foldedBytes(4, [1, 7, 0, 0, 0, 0, 120]),
+  foldedBytes(4, [0, 7, 0, 0, 0, 120]),
+]) {
+  assert.throws(() => folded.decode(frame), RangeError);
+}
+for (const count of [0, 1, 127, 128]) {
+  const value = folded.create({ words: Array<string>(count).fill("") });
+  const bytes = folded.encode(value);
+  assert.equal(bytes.length, 11 + Number(count >= 128) + Math.max(count - 1, 0));
+  assert.deepEqual(folded.decode(bytes), value);
+  const stream = Buffer.concat([bytes, bytes]);
+  assert.equal(folded.decodeFrom(stream).offset, bytes.length);
+  assert.deepEqual(folded.decodeFrom(stream, bytes.length).value, value);
+}
+for (const length of [0, 7, 8, 9, 15, 16, 31, 32, 33]) {
+  const ascii = "x".repeat(length);
+  const unicode = `${ascii}é🙂`;
+  const value = nodeFolded.create({ title: ascii, words: [ascii, unicode, "\uFEFF"] });
+  const bytes = folded.encode(value);
+  assert.deepEqual(nodeFolded.decode(bytes), value);
+  assert.deepEqual(nodeFolded.select(["words"])(bytes), { words: value.words });
+  assert.deepEqual(bunFolded.decode(bytes), value);
+  assert.deepEqual(bunFolded.select(["words"])(bytes), { words: value.words });
+}
+for (const file of ["typescript_tail_string.ts", "node/typescript_tail_string.ts", "bun/typescript_tail_string.ts"]) {
+  const codec: typeof import("./generated/typescript_tail_string.ts") = await import(new URL(file, dir).href);
+  for (const target of [1, 2n]) {
+    for (const label of ["", "short", "a".repeat(6400), "é北🐦".repeat(2000), "\uFEFF"]) {
+      const value = { label };
+      const expected = new TextEncoder().encode(label);
+      const payload = codec.encodePayloadForVersion(value, target);
+      assert.deepEqual(payload, expected);
+      assert.deepEqual(codec.decodePayloadForVersion(payload, target), value);
+      const frame = codec.encodeForVersion(value, target);
+      assert.deepEqual(payload, frame.subarray(payloadOffset(frame)));
+    }
+    for (const label of ["\uD800", "a".repeat(6400) + "\uDC00"]) {
+      assert.throws(() => codec.encodePayloadForVersion({ label }, target), /Invalid Unicode string/);
+    }
+  }
+}
+
+const unionRow = { words: ["a", "é"], flag: true, tag: 9 };
+const unknown = { kind: "Unknown", discriminant: 9, data: Uint8Array.of(0xff, 0xfe) };
+for (const [choice, variant] of [
+  [{ kind: "Text", value: "é" }, [0, 2, 0xc3, 0xa9]],
+  [{ kind: "Text", value: "" }, [0, 0]],
+  [{ kind: "Row", value: unionRow }, [1, 5, 1, 1, 97, 0xc3, 0xa9]],
+  [unknown, [9, 2, 0xff, 0xfe]],
+] as const) {
+  const value = { choice, inline_row: unionRow, tail: Uint8Array.of(9) };
+  const bytes = foldedUnion.encodeForVersion(value, 1n);
+  assert.deepEqual(bytes, foldedBytes(1, [...variant, 1, 1, 97, 2, 0xc3, 0xa9, 9]));
+  assert.deepEqual(foldedUnion.decode(bytes), value);
+}
+
 const fixed = codecs.get("typescript_fixed_records");
 const fixedFrame = readFileSync(new URL("typescript_fixed_records-2.bin", dir));
 const fixedValues = {
@@ -84,14 +200,14 @@ for (const overrides of [{ id: -1 }, { id: 0x1_0000_0000 }, { value: 0.5 }, { va
   assert.throws(() => fixed.encode({ rows: [{ ...fixedValues.rows[0], ...overrides }] }), RangeError);
 }
 assert.throws(() => fixed.encode({ rows: [{ ...fixedValues.rows[0], enabled: 1 }] }), TypeError);
-// Keep the envelope length valid while the row count demands more bytes than it contains.
+// Keep the envelope length valid while the payload ends inside a fixed-width row.
 const shortFixedFrame = withPayload(fixedFrame, fixedFrame.subarray(payloadOffset(fixedFrame), -1));
 const fixedStream = Buffer.concat([shortFixedFrame, fixed.encode(fixedValues)]);
-assert.throws(() => fixed.decodeFrom(fixedStream), /Unexpected end of Pojoc payload/);
+assert.throws(() => fixed.decodeFrom(fixedStream), /Invalid Pojoc tail array width/);
 assert.deepEqual(fixed.decodeFrom(fixedStream, shortFixedFrame.length).value, fixedValues);
 
-assert.throws(() => fixed.open(fixedStream).rows, /Unexpected end of Pojoc payload/);
-assert.throws(() => fixed.select(["rows"])(fixedStream), /Unexpected end of Pojoc payload/);
+assert.throws(() => fixed.open(fixedStream).rows, /Invalid Pojoc tail array width/);
+assert.throws(() => fixed.select(["rows"])(fixedStream), /Invalid Pojoc tail array width/);
 assert.deepEqual(fixed.open(fixedStream, shortFixedFrame.length).rows, fixedValues.rows);
 assert.deepEqual(fixed.select(["rows"])(fixedStream, shortFixedFrame.length), fixedValues);
 
@@ -112,11 +228,17 @@ for (const rows of [
   assert.throws(() => rows.get(0, "toString"), /Unknown Pojoc row field/);
 }
 assert.throws(() => fixed.openRows(fixedStream, "missing"), /Unknown fixed Pojoc row array/);
-assert.throws(() => fixed.openRows(fixedStream, "rows"), /Unexpected end of Pojoc payload/);
+assert.throws(() => fixed.openRows(fixedStream, "rows"), /Invalid Pojoc tail array width/);
 assert.equal(fixed.openRows(fixed.encode({ rows: [] }), "rows").length, 0);
 
 const intern = codecs.get("interning");
 const internBytes = readFileSync(new URL("interning-1.bin", dir));
+const cachedInternView = intern.open(internBytes);
+const rawTags = cachedInternView.raw_tags;
+const internTags = cachedInternView.tags;
+assert.equal(cachedInternView.primary_label, "first");
+assert.strictEqual(cachedInternView.raw_tags, rawTags);
+assert.strictEqual(cachedInternView.tags, internTags);
 const labels = ["", "São Paulo", "🦀", ...Array.from({ length: 128 }, (_, i) => `label ${i}`)];
 for (const count of [1, 2, 3, labels.length]) {
   const unique = labels.slice(0, count);
@@ -155,6 +277,13 @@ assert.throws(() => intern.decode(badIntern), TypeError);
 assert.throws(() => intern.select(["missing"]), /Unknown Pojoc field/);
 
 const importRoot = codecs.get("import_root");
+const importedDefaults = importRoot.create().child;
+const anotherImportedDefault = importRoot.create().child;
+assert.equal(importedDefaults.count, 5);
+assert.deepEqual(importedDefaults, anotherImportedDefault);
+assert.notStrictEqual(importedDefaults, anotherImportedDefault);
+assert.notStrictEqual(importedDefaults.blob, anotherImportedDefault.blob);
+assert.notStrictEqual(importedDefaults.sig, anotherImportedDefault.sig);
 const child = importRoot.decode(readFileSync(new URL("import_root-2.bin", dir)));
 assert.equal(child.name, "outside");
 assert.equal(child.child.label, "inside");
@@ -172,6 +301,11 @@ const formattedFrame = formatting.encode(formatting.create());
 assert.deepEqual([...formattedFrame.subarray(0, 2)], [128, 1]);
 assert.equal(formatting.open(formattedFrame).constructor, 7);
 assert.deepEqual(formatting.select(["constructor"])(formattedFrame), { constructor: 7 });
+const protoProjection = formatting.select(["__proto__"])(formattedFrame);
+assert.equal(Object.getPrototypeOf(protoProjection), Object.prototype);
+assert.deepEqual(Object.getOwnPropertyDescriptor(protoProjection, "__proto__"), {
+  value: "own field", enumerable: true, configurable: true, writable: true,
+});
 
 assert.equal(constraints.create().count, 5);
 assert.throws(() => constraints.encode(constraints.create({ count: 11 })), RangeError);
@@ -206,7 +340,7 @@ function trailingByte(frame: Uint8Array): Buffer {
 for (const version of [1, 2]) {
   const frame = readFileSync(new URL(`nested_pluck-${version}.bin`, dir));
   const malformed = trailingByte(frame);
-  assert.throws(() => nested.decode(malformed), /Unexpected trailing Pojoc payload/);
+  assert.throws(() => nested.decode(malformed), TypeError);
   assert.equal(nested.seek(malformed, "transform.position.x"), 99);
   const transform = nested.decode(frame).transform;
   assert.equal(nested.seek(malformed, "transform.description"), transform.description);
@@ -214,7 +348,7 @@ for (const version of [1, 2]) {
   assert.equal(nested.seek(malformed, "transform.position.label"), transform.position.label);
   assert.equal(compact.seek(frame, "transform.position.x"), 99);
   if (version === 2) assert.equal(compact.seek(malformed, "transform.position.x"), 99);
-  else assert.throws(() => compact.seek(malformed, "transform.position.x"), /Unexpected trailing Pojoc payload/);
+  else assert.throws(() => compact.seek(malformed, "transform.position.x"), TypeError);
 
   const start = payloadOffset(frame);
   const xOffset = frame.indexOf(Buffer.from([99, 0, 0, 0]), start);
@@ -261,6 +395,10 @@ for (const index of [0, 15, 16, 31]) {
 }
 
 const edge = codecs.get("edge");
+const bunEdge: typeof import("./generated/bun/edge.ts") = await import(
+  new URL("bun/edge.ts", dir).href
+);
+const nodeEdge: typeof bunEdge = await import(new URL("node/edge.ts", dir).href);
 assert.equal(edge.constants.pi_const, Math.PI);
 const edgeDefaults = edge.create();
 const seekWithInterns = edge.create({
@@ -272,10 +410,21 @@ for (const version of [6, 8]) {
   const frame = edge.encodeForVersion(seekWithInterns, version);
   assert.equal(edge.seek(frame, "seek_tag"), seekWithInterns.seek_tag);
   assert.equal(edge.seek(frame, "seek_label"), seekWithInterns.seek_label);
+  assert.equal(bunEdge.seek(frame, "seek_label"), seekWithInterns.seek_label);
+  assert.equal(nodeEdge.seek(frame, "seek_label"), seekWithInterns.seek_label);
   const truncatedTable = withPayload(frame, Uint8Array.of(1, 2, 0x61));
   assert.throws(() => edge.seek(truncatedTable, "seek_tag"), RangeError);
   const invalidTable = withPayload(frame, Uint8Array.of(127, 2, 0x61));
   assert.throws(() => edge.seek(invalidTable, "seek_tag"), /Invalid Pojoc intern table length/);
+  assert.throws(() => nodeEdge.seek(invalidTable, "seek_label"), /Invalid Pojoc intern table length/);
+}
+for (const seek_label of ["\uFEFF" + "é".repeat(10), "L".repeat(128)]) {
+  const frame = Buffer.from(edge.encode({ ...seekWithInterns, seek_label }));
+  assert.equal(bunEdge.seek(frame, "seek_label"), seek_label);
+  const start = frame.indexOf(seek_label, payloadOffset(frame));
+  assert(start >= payloadOffset(frame));
+  frame[start] = 0xff;
+  assert.throws(() => bunEdge.seek(frame, "seek_label"), TypeError);
 }
 const decodedDefaults = edge.decode(edge.encode(edgeDefaults));
 const mapFrame = Buffer.from(edge.encode(edge.create({
@@ -474,6 +623,28 @@ for (const profile of ["bun", "node"]) {
 const portableQuery: typeof import("./generated/typescript_query.ts") = await import(
   new URL("typescript_query.ts", dir).href
 );
+const queryValue = { offset: 127, limit: 128 };
+const queryFrame = portableQuery.encode(queryValue);
+const seekQuery: (input: Uint8Array, path: string) => never = portableQuery.seek;
+assert.throws(() => seekQuery(queryFrame, "offset"), /Unknown seekable Pojoc path offset/);
+const overlongQueryVersion = Uint8Array.of(0x81, 0, ...queryFrame.subarray(1));
+const queryStream = Uint8Array.of(0xff, ...overlongQueryVersion, ...queryFrame);
+for (const path of ["typescript_query.ts", "node/typescript_query.ts", "bun/typescript_query.ts"]) {
+  const codec: typeof portableQuery = await import(new URL(path, dir).href);
+  assert.deepEqual(codec.decode(queryFrame), queryValue);
+  assert.deepEqual(codec.decode(queryFrame.slice().buffer), queryValue);
+  assert.deepEqual(codec.decode(overlongQueryVersion), queryValue);
+  assert.deepEqual(codec.decodeFrom(queryStream, 1), {
+    value: queryValue,
+    version: 1n,
+    offset: 1 + overlongQueryVersion.length,
+  });
+  assert.deepEqual(codec.decode(queryStream.subarray(1 + overlongQueryVersion.length)), queryValue);
+  assert.throws(() => codec.decode(Uint8Array.of(2)), /Unsupported Pojoc version 2/);
+  assert.throws(() => codec.decode(queryFrame.subarray(0, 4)), /Unexpected end/);
+  assert.throws(() => codec.decode(queryFrame.subarray(0, -1)), /Unexpected end/);
+  assert.throws(() => codec.decode(trailingByte(queryFrame)), /trailing Pojoc payload/);
+}
 const portableRetype: typeof import("./generated/seek_retype.ts") = await import(
   new URL("seek_retype.ts", dir).href
 );
@@ -501,6 +672,39 @@ for (const profile of ["bun", "node"]) {
   assert.deepEqual(retype.decode(old), current);
 }
 
+for (const prefix of ["", "node/", "bun/"]) {
+  const codec: typeof import("./generated/typescript_open.ts") = await import(
+    new URL(prefix + "typescript_open.ts", dir).href
+  );
+  const value = { id: 0xffff_ffff, name: "北🐦" };
+  const frame = codec.encode(value);
+  assert.equal(codec.seek(frame, "id"), value.id);
+  assert.deepEqual(codec.select(["name", "id"])(frame), value);
+  assert.throws(() => codec.seek(frame, "name"), /Unknown seekable Pojoc path name/);
+  const offsetView = codec.open(Uint8Array.of(0, ...frame, ...frame), 1);
+  assert.equal(offsetView.name, value.name);
+  assert.equal(offsetView.id, value.id);
+  assert.deepEqual(Object.keys(offsetView), []);
+
+  const absent = codec.open(codec.encode({ id: 42, name: null }));
+  assert.equal(absent.name, null);
+  assert.equal(absent.id, 42);
+  assert.equal(absent.name, null);
+
+  const badTail = codec.encode({ id: 42, name: "x" });
+  badTail[badTail.length - 1] = 0xff;
+  assert.deepEqual(codec.select(["id"])(badTail), { id: 42 });
+  assert.throws(() => codec.select(["name"])(badTail), TypeError);
+  const view = codec.open(badTail);
+  assert.equal(view.id, 42);
+  for (let i = 0; i < 2; i++) assert.throws(() => view.name, TypeError);
+  assert.equal(view.id, 42);
+
+  // The envelope is complete, but its bitmap and fixed fields do not fit.
+  const shortPrefix = codec.open(Uint8Array.of(1, 2, 0, 0, 0, 1, 0));
+  for (let i = 0; i < 2; i++) assert.throws(() => shortPrefix.id, /Unexpected end/);
+}
+
 const fixedEnvelope = await import(new URL("fixed_envelope.ts", dir).href);
 for (const profile of ["bun", "node"]) {
   const tuned = await import(new URL(profile + "/fixed_envelope.ts", dir).href);
@@ -508,7 +712,23 @@ for (const profile of ["bun", "node"]) {
     const frame = Uint8Array.from(readFileSync(new URL(`fixed_envelope-${version}.bin`, dir)));
     const value = fixedEnvelope.decode(frame);
     assert.deepEqual(tuned.encodeForVersion(value, version), frame);
-    if (version === 128) assert.deepEqual(tuned.encode(value), frame);
+    assert.deepEqual(tuned.encodeForVersion(value, BigInt(version)), frame);
+    if (version === 128) {
+      assert.deepEqual(tuned.encode(value), frame);
+      assert.throws(() => tuned.encodeForVersion(value, 2 ** 53), /Use bigint for a large Pojoc version/);
+      assert.throws(() => tuned.encodeForVersion(value, -1n), /Expected unsigned 64-bit varint/);
+      assert.throws(() => tuned.encodeForVersion(value, 3), /Unsupported Pojoc version 3/);
+      const noncanonical = Uint8Array.of(0x80, 0x81, 0, ...frame.subarray(2));
+      const stream = Uint8Array.of(0xff, ...noncanonical, ...frame);
+      assert.deepEqual(tuned.decodeFrom(stream, 1), {
+        value,
+        version: 128n,
+        offset: 1 + noncanonical.length,
+      });
+      assert.deepEqual(tuned.decodeFrom(stream, 1 + noncanonical.length).value, value);
+      assert.throws(() => tuned.decode(frame.subarray(0, 1)), RangeError);
+      assert.throws(() => tuned.decode(frame.subarray(0, -1)), RangeError);
+    }
   }
 }
 

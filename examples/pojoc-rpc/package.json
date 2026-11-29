@@ -1,0 +1,17 @@
+{
+  "name": "pojoc-rpc-example",
+  "description": "pRPC interoperability example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "test": "node --test scripts/interop.test.mjs"
+  },
+  "dependencies": {
+    "@pojoc/prpc": "file:../../packages/prpc",
+    "ws": "^8.23.1"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.1"
+  }
+}

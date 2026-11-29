@@ -1,0 +1,17 @@
+schema UserBatch {
+  version 1 {
+    type User {
+      id: u32 = 0
+      name: string = ""
+      region: string = ""
+    }
+
+    fields {
+      users: [User](max: 32) = []
+    }
+  }
+
+  version 2 {
+    diff { + source: string = "" }
+  }
+}

@@ -1,0 +1,21 @@
+import "./summary.pojoc" as UserSummary
+
+service Directory {
+  unary lookupUser(Query) -> UserSummary = 7
+  unary ping(Ping) -> Ping = 0
+}
+
+schema Query {
+  version 1 {
+    fields { label: string }
+  }
+  version 2 {
+    diff { + region: string? }
+  }
+}
+
+schema Ping {
+  version 1 {
+    fields { value: u8 }
+  }
+}

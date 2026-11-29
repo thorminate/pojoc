@@ -38,6 +38,9 @@ generated_strict!(pub pojoc_import_root, "/pojoc_import_root.rs");
 generated_strict!(pub pojoc_typescript_fixed_records, "/pojoc_typescript_fixed_records.rs");
 generated_strict!(pub pojoc_fixed_envelope, "/pojoc_fixed_envelope.rs");
 
+generated_strict!(pub pojoc_wire_tail, "/pojoc_wire_tail.rs");
+generated_strict!(pub pojoc_wire_tail_union, "/pojoc_wire_tail_union.rs");
+
 pub use flatbuf::fb_player;
 pub mod stdio_rkyv;
 
