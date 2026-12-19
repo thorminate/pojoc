@@ -1,11 +1,36 @@
 export const PROTOCOL_VERSION = 1;
 export const BODY_LIMIT = 4096;
 export const DEADLINE = 5000;
+export const LIMIT = 64;
+export const HELLO = 0;
+export const READY = 1;
+export const CALL = 2;
+export const RESULT = 3;
+export const FAILURE = 4;
 export const EVENT = 5;
 export const EVENT_PROTOCOL = "prpc.events";
 
 export class RpcError extends Error {
   constructor(readonly code: string) { super(code); }
+}
+
+export function varintSize(id: number): number {
+  return Math.ceil((32 - Math.clz32(id)) / 7);
+}
+
+export function writeFrame(type: number, id: number, body: Uint8Array, operation?: number): Uint8Array {
+  let offset = operation === undefined ? 1 : 2;
+  const message = new Uint8Array(offset + varintSize(id) + body.length);
+  message[0] = type;
+  if (operation !== undefined) message[1] = operation;
+  let remaining = id;
+  while (remaining >= 128) {
+    message[offset++] = (remaining & 127) | 128;
+    remaining >>>= 7;
+  }
+  message[offset++] = remaining;
+  message.set(body, offset);
+  return message;
 }
 
 export function readVarint(bytes: Uint8Array, offset = 0) {

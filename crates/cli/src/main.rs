@@ -1,6 +1,6 @@
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use pojoc_build::codegen::generate;
 use pojoc_build::codegen::typescript::{GenerationOptions, RuntimeProfile, generate_with_options};
+use pojoc_build::codegen::{RustOptions, generate_with_options as generate_rust};
 use pojoc_build::core::types::TypeId;
 use pojoc_build::schema::ir::ir_types::{FieldIR, ResolvedConst, ResolvedSchema, latest_by_name};
 use pojoc_build::schema::render::{
@@ -167,7 +167,9 @@ fn build(args: BuildArgs) -> i32 {
         }
         _ => {}
     }
-    pojoc_build::set_emit_serde(!no_serde);
+    let rust_options = RustOptions {
+        emit_serde: !no_serde,
+    };
 
     let mut orchestrator = ImportOrchestrator::new();
 
@@ -192,7 +194,7 @@ fn build(args: BuildArgs) -> i32 {
 
     let t = Instant::now();
     let (code, extension) = match target {
-        Target::Rust => (generate(&schema), ".rs"),
+        Target::Rust => (generate_rust(&schema, rust_options), ".rs"),
         Target::Typescript => {
             let profile = if bun {
                 RuntimeProfile::Bun

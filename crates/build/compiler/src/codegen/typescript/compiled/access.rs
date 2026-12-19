@@ -1,8 +1,8 @@
 use super::super::literals::data_key;
+use super::super::plan::{FieldPlan, TsDefault};
 use super::super::readers::fixed_scalar;
 use super::records::{Field, bitmap, members};
-use super::{Op, Program, call, cast, literal, name};
-use serde_json::Value;
+use super::{Op, Program, call, literal};
 use std::fmt::Write;
 
 pub(super) struct Access<'a> {
@@ -12,7 +12,7 @@ pub(super) struct Access<'a> {
 }
 
 impl<'a> Access<'a> {
-    pub(super) fn new(fields: &'a [serde_json::Value]) -> Self {
+    pub(super) fn new(fields: &'a [FieldPlan]) -> Self {
         let fields = members(fields);
         let mut width = 0;
         let offsets = fields
@@ -45,7 +45,7 @@ impl Program<'_> {
     ) {
         self.imports.extend(["invalid", "type FieldScan"]);
         let fields = self.layouts[layout].fields;
-        let has_proto_field = fields.iter().any(|field| name(field) == "__proto__");
+        let has_proto_field = fields.iter().any(|field| field.name == "__proto__");
         if has_proto_field {
             self.use_symbol("setField");
         }
@@ -242,10 +242,10 @@ export function select<K extends keyof __Current & string>(keys: readonly K[]) {
             out.push_str("\nclass __View {\n  #read: (index: number) => unknown;\n\n  constructor(r: Envelope) {\n    this.#read = __view(r);\n  }\n");
         }
         for (i, field) in access.fields.iter().enumerate() {
-            let key = if name(field.spec) == "constructor" {
+            let key = if field.spec.name == "constructor" {
                 r#"["constructor"]"#.to_owned()
             } else {
-                data_key(name(field.spec))
+                data_key(&field.spec.name)
             };
             writeln!(out, "\n  get {key}() {{").unwrap();
             if direct {
@@ -304,31 +304,31 @@ export function select<K extends keyof __Current & string>(keys: readonly K[]) {
         if current.iter().any(|field| {
             source
                 .iter()
-                .any(|old| old["id"] == field["id"] && !(cast(old) && field["lazy"] == true))
+                .any(|old| old.id == field.id && !(old.cast && field.lazy))
         }) {
             self.access_layout(wire);
-            let intern = self.root(scope, version)["intern"] == true;
+            let intern = self.root(scope, version).intern;
             self.write_field_view(&mut out, wire, &access, intern, "const read = ");
         }
         self.use_symbol("cacheFields");
         out.push_str("  return cacheFields((index) => {\n    switch (index) {\n");
         for (index, target) in current.iter().enumerate() {
             writeln!(out, "      case {index}: {{").unwrap();
-            let ty = &target["ty"];
+            let ty = &target.ty;
             let value = match source
                 .iter()
                 .enumerate()
-                .find(|(_, old)| old["id"] == target["id"])
+                .find(|(_, old)| old.id == target.id)
             {
-                Some((_, old)) if cast(old) && target["lazy"] == true => {
-                    self.default_expr(scope, ty, &Value::Null)
+                Some((_, old)) if old.cast && target.lazy => {
+                    self.default_expr(scope, ty, &TsDefault::Null)
                 }
-                Some((offset, old)) if old["ty"] != *ty || cast(old) => {
-                    let convert = self.adapt(scope, &old["ty"], ty, false);
+                Some((offset, old)) if old.ty != *ty || old.cast => {
+                    let convert = self.adapt(scope, &old.ty, ty, false);
                     format!("{convert}(read({offset}))")
                 }
                 Some((offset, _)) => format!("read({offset})"),
-                None => self.default_expr(scope, ty, &target["default"]),
+                None => self.default_expr(scope, ty, &target.default),
             };
             if self.has_validation(ty) {
                 writeln!(out, "        const value = {value};").unwrap();
@@ -408,12 +408,12 @@ export function select<K extends keyof __Current & string>(keys: readonly K[]) {
             let inline_u32 = access
                 .fields
                 .iter()
-                .filter(|field| field.ty == "u32")
+                .filter(|field| field.ty.is_primitive("u32"))
                 .count()
                 == 1;
             let mut bindings = vec!["r"];
             if access.fields.iter().any(|field| {
-                !(inline_u32 && field.ty == "u32")
+                !(inline_u32 && field.ty.is_primitive("u32"))
                     && self.member_read_args(field, true).contains(&"table")
             }) {
                 bindings.push("table");
@@ -428,8 +428,8 @@ export function select<K extends keyof __Current & string>(keys: readonly K[]) {
             )
             .unwrap();
             for (i, field) in access.fields.iter().enumerate() {
-                let check = field.spec["tail"].is_null() && self.has_validation(field.ty);
-                let direct_u32 = inline_u32 && field.ty == "u32";
+                let check = field.spec.tail.is_none() && self.has_validation(field.ty);
+                let direct_u32 = inline_u32 && field.ty.is_primitive("u32");
                 if check || direct_u32 {
                     writeln!(out, "    case {i}: {{").unwrap();
                 } else {
@@ -450,7 +450,7 @@ export function select<K extends keyof __Current & string>(keys: readonly K[]) {
                     out.push_str("      return v0;\n    }\n");
                     continue;
                 }
-                let (read, args) = self.member_reader(scope, field, true, cast(field.spec));
+                let (read, args) = self.member_reader(scope, field, true, field.spec.cast);
                 let prefix = if check { "const value = " } else { "return " };
                 call(&mut out, 6, prefix, &read, args, ";");
                 if check {

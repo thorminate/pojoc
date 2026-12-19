@@ -1,17 +1,19 @@
 use super::super::literals::string_literal;
+use super::super::plan::{UnionVariantPlan, WireType, js_float, js_option_f64, js_option_usize};
 use super::super::readers::fixed_scalar;
 use super::super::writers::scalar_writer;
-use super::{Op, Program, call, optional, tag};
+use super::{Op, Program, call};
 use crate::core::types::primitive_info;
-use serde_json::Value;
+use crate::schema::ir::layout::Tail;
+use std::collections::BTreeSet;
 use std::fmt::Write;
 
-pub(super) fn typed_array(ty: &Value) -> Option<&'static str> {
-    primitive_info(ty.as_str()?)?.typescript_array
+pub(super) fn typed_array(ty: &WireType) -> Option<&'static str> {
+    primitive_info(ty.as_primitive()?)?.typescript_array
 }
 
-fn scalar_reader(ty: &Value) -> Option<&'static str> {
-    match ty.as_str()? {
+fn scalar_reader(ty: &WireType) -> Option<&'static str> {
+    match ty.as_primitive()? {
         "string" => Some("readString"),
         "varint32" => Some("readVarint32"),
         "varint64" => Some("readVarint"),
@@ -21,160 +23,173 @@ fn scalar_reader(ty: &Value) -> Option<&'static str> {
 }
 
 impl Program<'_> {
-    pub(super) fn reader(&mut self, scope: usize, ty: &Value, historical: bool) -> String {
+    pub(super) fn reader(&mut self, scope: usize, ty: &WireType, historical: bool) -> String {
         if let Some(read) = scalar_reader(ty) {
             return self.use_symbol(read).into();
         }
-        if tag(ty) == "record" {
-            return self.read_record(scope, ty, false);
+        if let WireType::Record { wire, current } = ty {
+            return self.read_record(scope, wire, current, false);
         }
         self.read_op(scope, ty, historical)
     }
 
-    pub(super) fn read_args(&self, ty: &Value) -> &'static [&'static str] {
-        match ty.as_str() {
+    pub(super) fn read_args(&self, ty: &WireType) -> &'static [&'static str] {
+        match ty.as_primitive() {
             Some("string" | "varint32" | "varint64") => &["r"],
             _ => &["r", "table"],
         }
     }
 
-    fn read_op(&mut self, scope: usize, ty: &Value, historical: bool) -> String {
-        if tag(ty) == "record" {
-            return self.read_record(scope, ty, false);
+    fn read_op(&mut self, scope: usize, ty: &WireType, historical: bool) -> String {
+        if let WireType::Record { wire, current } = ty {
+            return self.read_record(scope, wire, current, false);
         }
-        let (id, build) = self.reserve(Op::Read, scope, format!("value:{historical}:{ty}"));
+        let (id, build) = self.reserve(Op::Read, scope, format!("value:{historical}:{ty:?}"));
         let f = format!("__read{id}");
         if !build {
             return f;
         }
         let mut out = format!("function {f}(r: Cursor, table: ReadTable): unknown {{\n");
-        if let Some(primitive) = ty.as_str() {
-            self.use_symbol("readScalar");
-            writeln!(out, "  return readScalar(r, \"{primitive}\", table);").unwrap();
-        } else {
-            match tag(ty) {
-                "bytes" => {
-                    self.use_symbol("readBytes");
-                    writeln!(out, "  return readBytes(r, {});", ty[1]).unwrap();
-                }
-                "bits" => {
-                    self.use_symbol("readBytes");
-                    self.use_symbol("resized");
-                    writeln!(out, "  return resized(readBytes(r, {}), {});", ty[1], ty[2]).unwrap();
-                }
-                "enum" => {
-                    self.use_symbol("readUint");
-                    let valid = self.enum_check(scope, &ty[2]);
-                    writeln!(out, "  const value = readUint(r, {});", ty[1]).unwrap();
-                    writeln!(
-                        out,
-                        "  if (!{valid}(value)) invalid(\"Invalid Pojoc enum discriminant\");"
-                    )
-                    .unwrap();
-                    out.push_str("  return value;\n");
-                }
-                "union" => self.read_union(&mut out, scope, ty),
-                "import" => {
-                    let (scope, version) = self.imported(scope, ty);
-                    let read = self.read_root(scope, version, false);
-                    writeln!(out, "  return {read}(r);").unwrap();
-                }
-                "optional" => {
-                    self.use_symbol("readByte");
-                    let read = self.reader(scope, &ty[1], historical);
-                    writeln!(
-                        out,
-                        "  return readByte(r) ? {read}({}) : null;",
-                        self.read_args(&ty[1]).join(", ")
-                    )
-                    .unwrap();
-                }
-                "constraint" | "box" => {
-                    let read = self.reader(scope, &ty[1], historical);
-                    call(&mut out, 2, "return ", &read, self.read_args(&ty[1]), ";");
-                }
-                "vfloat" => {
-                    self.use_symbol("readUint");
-                    writeln!(
-                        out,
-                        "  return Math.fround({} + readUint(r, {}) * {});",
-                        ty[1], ty[3], ty[2]
-                    )
-                    .unwrap();
-                }
-                "tuple" => {
-                    let items = ty[1].as_array().unwrap();
-                    if items.is_empty() {
-                        out.push_str("  return [];\n");
+        match ty {
+            WireType::Primitive(primitive) => {
+                self.use_symbol("readScalar");
+                writeln!(out, "  return readScalar(r, \"{primitive}\", table);").unwrap();
+            }
+            WireType::Bytes(width) => {
+                self.use_symbol("readBytes");
+                writeln!(out, "  return readBytes(r, {width});").unwrap();
+            }
+            WireType::Bits {
+                wire_width,
+                current_width,
+            } => {
+                self.use_symbol("readBytes");
+                self.use_symbol("resized");
+                writeln!(
+                    out,
+                    "  return resized(readBytes(r, {wire_width}), {current_width});"
+                )
+                .unwrap();
+            }
+            WireType::Enum { width, valid, .. } => {
+                self.use_symbol("readUint");
+                let valid = self.enum_check(scope, valid);
+                writeln!(out, "  const value = readUint(r, {width});").unwrap();
+                writeln!(
+                    out,
+                    "  if (!{valid}(value)) invalid(\"Invalid Pojoc enum discriminant\");"
+                )
+                .unwrap();
+                out.push_str("  return value;\n");
+            }
+            WireType::Union {
+                width,
+                wire_variants,
+                ..
+            } => self.read_union(&mut out, scope, *width, wire_variants),
+            WireType::Import { alias, version } => {
+                let (scope, version) = self.imported(scope, alias, *version);
+                let read = self.read_root(scope, version, false);
+                writeln!(out, "  return {read}(r);").unwrap();
+            }
+            WireType::Optional(inner) => {
+                self.use_symbol("readByte");
+                let read = self.reader(scope, inner, historical);
+                writeln!(
+                    out,
+                    "  return readByte(r) ? {read}({}) : null;",
+                    self.read_args(inner).join(", ")
+                )
+                .unwrap();
+            }
+            WireType::Constraint { inner, .. } | WireType::Boxed(inner) => {
+                let read = self.reader(scope, inner, historical);
+                call(&mut out, 2, "return ", &read, self.read_args(inner), ";");
+            }
+            WireType::VFloat { min, step, width } => {
+                self.use_symbol("readUint");
+                writeln!(
+                    out,
+                    "  return Math.fround({} + readUint(r, {width}) * {});",
+                    js_float(*min),
+                    js_float(*step)
+                )
+                .unwrap();
+            }
+            WireType::Tuple(items) => {
+                if items.is_empty() {
+                    out.push_str("  return [];\n");
+                } else {
+                    let values: Vec<_> = items
+                        .iter()
+                        .map(|item| {
+                            let read = self.reader(scope, item, false);
+                            format!("{read}({})", self.read_args(item).join(", "))
+                        })
+                        .collect();
+                    let inline = format!("  return [{}];", values.join(", "));
+                    if inline.len() <= 80 {
+                        writeln!(out, "{inline}").unwrap();
                     } else {
-                        let values: Vec<_> = items
-                            .iter()
-                            .map(|item| {
-                                let read = self.reader(scope, item, false);
-                                format!("{read}({})", self.read_args(item).join(", "))
-                            })
-                            .collect();
-                        let inline = format!("  return [{}];", values.join(", "));
-                        if inline.len() <= 80 {
-                            writeln!(out, "{inline}").unwrap();
-                        } else {
-                            out.push_str("  return [\n");
-                            for value in values {
-                                writeln!(out, "    {value},").unwrap();
-                            }
-                            out.push_str("  ];\n");
+                        out.push_str("  return [\n");
+                        for value in values {
+                            writeln!(out, "    {value},").unwrap();
                         }
+                        out.push_str("  ];\n");
                     }
                 }
-                "delta" => {
-                    self.use_symbol("decodeDelta");
-                    let count = self.array_count(&ty[2]);
-                    writeln!(out, "  return decodeDelta(r, {}, {count});", ty[1]).unwrap();
-                }
-                "array" => {
-                    let count = self.array_count(&ty[2]);
-                    self.read_array(&mut out, scope, &ty[1], &count);
-                }
-                "map" => {
-                    self.use_symbol("readPairs");
-                    let key = self.read_op(scope, &ty[1], false);
-                    let item = self.read_op(scope, &ty[2], false);
-                    call(
-                        &mut out,
-                        2,
-                        "return ",
-                        "readPairs",
-                        &["r", &ty[3].to_string(), "table", &key, &item],
-                        ";",
-                    );
-                }
-                tag => unreachable!("unhandled TypeScript reader for {tag}"),
             }
+            WireType::Delta { item, count } => {
+                self.use_symbol("decodeDelta");
+                let count = self.array_count(*count);
+                let primitive = item.as_primitive().unwrap();
+                writeln!(out, "  return decodeDelta(r, \"{primitive}\", {count});").unwrap();
+            }
+            WireType::Array { item, count } => {
+                let count = self.array_count(*count);
+                self.read_array(&mut out, scope, item, &count);
+            }
+            WireType::Map { key, value, count } => {
+                self.use_symbol("readPairs");
+                let key = self.read_op(scope, key, false);
+                let item = self.read_op(scope, value, false);
+                let count = js_option_usize(*count);
+                call(
+                    &mut out,
+                    2,
+                    "return ",
+                    "readPairs",
+                    &["r", &count, "table", &key, &item],
+                    ";",
+                );
+            }
+            WireType::Record { .. } => unreachable!(),
         }
         out.push_str("}\n");
         self.functions[id] = out;
         f
     }
 
-    pub(super) fn array_count(&mut self, size: &Value) -> String {
-        if size.is_null() {
-            let read = self.use_symbol("readLength");
-            format!("{read}(r)")
-        } else {
-            size.to_string()
+    pub(super) fn array_count(&mut self, size: Option<usize>) -> String {
+        match size {
+            None => {
+                let read = self.use_symbol("readLength");
+                format!("{read}(r)")
+            }
+            Some(size) => size.to_string(),
         }
     }
 
-    fn read_array(&mut self, out: &mut String, scope: usize, item: &Value, count: &str) {
+    fn read_array(&mut self, out: &mut String, scope: usize, item: &WireType, count: &str) {
         if let Some(ctor) = typed_array(item) {
             self.use_symbol("readPacked");
             call(out, 2, "return ", "readPacked", &["r", ctor, count], ";");
-        } else if item == "varint32" {
+        } else if item.is_primitive("varint32") {
             self.use_symbol("readVarint32Array");
             call(out, 2, "return ", "readVarint32Array", &["r", count], ";");
-        } else if tag(item) == "record"
-            && item[1] == item[2]
-            && let record = self.record(scope, item, true)
+        } else if let WireType::Record { wire, current } = item
+            && wire == current
+            && let record = self.record_id(scope, wire)
             && let Some(width) = self.fixed_layout(record)
         {
             let read = self.read_fixed_layout(record);
@@ -201,17 +216,12 @@ impl Program<'_> {
         }
     }
 
-    fn enum_check(&mut self, scope: usize, items: &Value) -> String {
-        let (id, build) = self.reserve(Op::Read, scope, format!("enum:{items}"));
+    fn enum_check(&mut self, scope: usize, items: &[u32]) -> String {
+        let (id, build) = self.reserve(Op::Read, scope, format!("enum:{items:?}"));
         let f = format!("__enum{id}");
         if build {
             self.use_symbol("invalid");
-            let mut values = items
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|v| v.as_u64().unwrap())
-                .collect::<BTreeSet<_>>();
+            let mut values = items.iter().copied().collect::<BTreeSet<_>>();
             values.insert(0);
             let last = *values.last().unwrap();
             let mut out = format!("function {f}(value: number): boolean {{\n");
@@ -234,16 +244,22 @@ impl Program<'_> {
         f
     }
 
-    fn read_union(&mut self, out: &mut String, scope: usize, ty: &Value) {
+    fn read_union(
+        &mut self,
+        out: &mut String,
+        scope: usize,
+        width: u8,
+        variants: &[UnionVariantPlan],
+    ) {
         self.imports
             .extend(["readBytes", "readUint", "readVariant"]);
-        writeln!(out, "  const discriminant = readUint(r, {});", ty[1]).unwrap();
+        writeln!(out, "  const discriminant = readUint(r, {width});").unwrap();
         let read = self.use_symbol("readLength");
         writeln!(out, "  const size = {read}(r);\n  switch (discriminant) {{").unwrap();
-        for variant in ty[2].as_array().unwrap() {
-            let kind = string_literal(variant[1].as_str().unwrap());
-            let reader = self.variant_reader(scope, &variant[2], &kind);
-            writeln!(out, "    case {}:", variant[0]).unwrap();
+        for variant in variants {
+            let kind = string_literal(&variant.name);
+            let reader = self.variant_reader(scope, &variant.payload, &kind);
+            writeln!(out, "    case {}:", variant.discriminant).unwrap();
             call(
                 out,
                 6,
@@ -256,21 +272,18 @@ impl Program<'_> {
         out.push_str("    default:\n      return { kind: \"Unknown\", discriminant, data: readBytes(r, size) };\n  }\n");
     }
 
-    fn variant_reader(&mut self, scope: usize, ty: &Value, kind: &str) -> String {
-        let mut inner = ty;
-        while tag(inner) == "constraint" {
-            inner = &inner[1];
+    fn variant_reader(&mut self, scope: usize, ty: &WireType, kind: &str) -> String {
+        let inner = ty.unwrap_constraints();
+        if let WireType::Record { wire, current } = inner {
+            return self.read_record(scope, wire, current, true);
         }
-        if tag(inner) == "record" {
-            return self.read_record(scope, inner, true);
-        }
-        if inner == "string" {
-            return self.tail_reader(scope, ty, &serde_json::json!(["string"]), kind);
+        if inner.is_primitive("string") {
+            return self.tail_reader(scope, ty, Tail::String, kind);
         }
         if !self.has_validation(ty) {
             return self.read_op(scope, ty, false);
         }
-        let (id, build) = self.reserve(Op::Read, scope, format!("variant:{kind}:{ty}"));
+        let (id, build) = self.reserve(Op::Read, scope, format!("variant:{kind}:{ty:?}"));
         let f = format!("__read{id}");
         if build {
             let read = self.reader(scope, ty, false);
@@ -284,18 +297,18 @@ impl Program<'_> {
         f
     }
 
-    pub(super) fn has_validation(&self, mut ty: &Value) -> bool {
-        while optional(ty) {
-            ty = &ty[1];
+    pub(super) fn has_validation(&self, mut ty: &WireType) -> bool {
+        while let WireType::Optional(inner) = ty {
+            ty = inner;
         }
-        tag(ty) == "constraint"
+        matches!(ty, WireType::Constraint { .. })
     }
 
     pub(super) fn validate(
         &mut self,
         out: &mut String,
         indent: usize,
-        mut ty: &Value,
+        mut ty: &WireType,
         value: &str,
         field: &str,
     ) {
@@ -303,20 +316,25 @@ impl Program<'_> {
             return;
         }
         let mut indent = indent;
-        if optional(ty) {
+        if ty.is_optional() {
             writeln!(out, "{:indent$}if ({value} != null)", "").unwrap();
             indent += 2;
-            while optional(ty) {
-                ty = &ty[1];
+            while let WireType::Optional(inner) = ty {
+                ty = inner;
             }
         }
+        let WireType::Constraint { min, max, .. } = ty else {
+            unreachable!();
+        };
         self.use_symbol("validateRange");
+        let min = js_option_f64(*min);
+        let max = js_option_f64(*max);
         call(
             out,
             indent,
             "",
             "validateRange",
-            &[value, &ty[2].to_string(), &ty[3].to_string(), field],
+            &[value, &min, &max, field],
             ";",
         );
     }
@@ -326,11 +344,11 @@ impl Program<'_> {
         out: &mut String,
         indent: usize,
         scope: usize,
-        ty: &Value,
+        ty: &WireType,
         value: &str,
         historical: bool,
     ) {
-        if let Some(primitive) = ty.as_str() {
+        if let Some(primitive) = ty.as_primitive() {
             let write = self.use_symbol(scalar_writer(primitive).unwrap());
             let args = if primitive == "intern" {
                 &["w", value, "table"][..]
@@ -338,9 +356,9 @@ impl Program<'_> {
                 &["w", value][..]
             };
             call(out, indent, "", write, args, ";");
-        } else if tag(ty) == "record" {
+        } else if let WireType::Record { wire, current } = ty {
             self.use_symbol("object");
-            let write = self.write_record(scope, ty, false);
+            let write = self.write_record(scope, wire, current, false);
             call(
                 out,
                 indent,
@@ -355,8 +373,8 @@ impl Program<'_> {
         }
     }
 
-    fn write_op(&mut self, scope: usize, ty: &Value, historical: bool) -> String {
-        let (id, build) = self.reserve(Op::Write, scope, format!("value:{historical}:{ty}"));
+    fn write_op(&mut self, scope: usize, ty: &WireType, historical: bool) -> String {
+        let (id, build) = self.reserve(Op::Write, scope, format!("value:{historical}:{ty:?}"));
         let f = format!("__write{id}");
         if !build {
             return f;
@@ -364,110 +382,117 @@ impl Program<'_> {
         self.imports.extend(["type WriteCursor", "type WriteTable"]);
         let mut out =
             format!("function {f}(w: WriteCursor, value: unknown, table: WriteTable): void {{\n");
-        if ty.is_string() {
-            self.write_value(&mut out, 2, scope, ty, "value", historical);
-        } else {
-            match tag(ty) {
-                "bytes" | "bits" => {
-                    self.use_symbol("writeFixedBytes");
-                    let width = ty[1].to_string();
-                    let bitset = ty[2].to_string();
-                    let mut args = vec!["w", "value", &width];
-                    if tag(ty) == "bits" {
-                        args.push(&bitset);
+        match ty {
+            WireType::Primitive(_) | WireType::Record { .. } => {
+                self.write_value(&mut out, 2, scope, ty, "value", historical);
+            }
+            WireType::Bytes(width) => {
+                self.use_symbol("writeFixedBytes");
+                let width = width.to_string();
+                call(
+                    &mut out,
+                    2,
+                    "",
+                    "writeFixedBytes",
+                    &["w", "value", &width],
+                    ";",
+                );
+            }
+            WireType::Bits {
+                wire_width,
+                current_width,
+            } => {
+                self.use_symbol("writeFixedBytes");
+                let width = wire_width.to_string();
+                let bitset = current_width.to_string();
+                call(
+                    &mut out,
+                    2,
+                    "",
+                    "writeFixedBytes",
+                    &["w", "value", &width, &bitset],
+                    ";",
+                );
+            }
+            WireType::Enum { width, valid, max } => {
+                self.use_symbol("writeUint");
+                let valid = self.enum_check(scope, valid);
+                writeln!(out, "  if (typeof value !== \"number\" || !{valid}(value))\n    invalid(\"Invalid enum value\");").unwrap();
+                writeln!(out, "  writeUint(w, {width}, value <= {max} ? value : 0);").unwrap();
+            }
+            WireType::Union {
+                width,
+                current_variants,
+                ..
+            } => self.write_union(&mut out, scope, *width, current_variants),
+            WireType::Import { alias, version } => {
+                let (scope, version) = self.imported(scope, alias, *version);
+                let write = self.write_root(scope, version, true);
+                writeln!(out, "  {write}(w, value);").unwrap();
+            }
+            WireType::Optional(inner) => {
+                self.use_symbol("writeByte");
+                out.push_str("  writeByte(w, value == null ? 0 : 1);\n  if (value != null) {\n");
+                self.write_value(&mut out, 4, scope, inner, "value", historical);
+                out.push_str("  }\n");
+            }
+            WireType::Constraint { inner, .. } | WireType::Boxed(inner) => {
+                self.write_value(&mut out, 2, scope, inner, "value", historical);
+            }
+            WireType::VFloat { min, step, width } => {
+                self.use_symbol("writeVFloat");
+                call(
+                    &mut out,
+                    2,
+                    "",
+                    "writeVFloat",
+                    &[
+                        "w",
+                        "value",
+                        &width.to_string(),
+                        &js_float(*min),
+                        &js_float(*step),
+                    ],
+                    ";",
+                );
+            }
+            WireType::Tuple(items) => {
+                self.imports.extend(["invalid", "sequence"]);
+                out.push_str("  const items = sequence(value);\n");
+                writeln!(
+                    out,
+                    "  if (items.length !== {}) invalid(\"Invalid Pojoc tuple length\");",
+                    items.len()
+                )
+                .unwrap();
+                if !self.write_fixed_span(
+                    &mut out,
+                    items
+                        .iter()
+                        .enumerate()
+                        .map(|(i, item)| (item, format!("items[{i}]"))),
+                ) {
+                    for (i, item) in items.iter().enumerate() {
+                        self.write_value(&mut out, 2, scope, item, &format!("items[{i}]"), false);
                     }
-                    call(&mut out, 2, "", "writeFixedBytes", &args, ";");
                 }
-                "enum" => {
-                    self.use_symbol("writeUint");
-                    let valid = self.enum_check(scope, &ty[2]);
-                    writeln!(out, "  if (typeof value !== \"number\" || !{valid}(value))\n    invalid(\"Invalid enum value\");").unwrap();
-                    writeln!(
-                        out,
-                        "  writeUint(w, {}, value <= {} ? value : 0);",
-                        ty[1], ty[3]
-                    )
-                    .unwrap();
-                }
-                "union" => self.write_union(&mut out, scope, ty),
-                "record" => self.write_value(&mut out, 2, scope, ty, "value", historical),
-                "import" => {
-                    let (scope, version) = self.imported(scope, ty);
-                    let write = self.write_root(scope, version, true);
-                    writeln!(out, "  {write}(w, value);").unwrap();
-                }
-                "optional" => {
-                    self.use_symbol("writeByte");
-                    out.push_str(
-                        "  writeByte(w, value == null ? 0 : 1);\n  if (value != null) {\n",
-                    );
-                    self.write_value(&mut out, 4, scope, &ty[1], "value", historical);
-                    out.push_str("  }\n");
-                }
-                "constraint" | "box" => {
-                    self.write_value(&mut out, 2, scope, &ty[1], "value", historical)
-                }
-                "vfloat" => {
-                    self.use_symbol("writeVFloat");
-                    call(
-                        &mut out,
-                        2,
-                        "",
-                        "writeVFloat",
-                        &[
-                            "w",
-                            "value",
-                            &ty[3].to_string(),
-                            &ty[1].to_string(),
-                            &ty[2].to_string(),
-                        ],
-                        ";",
-                    );
-                }
-                "tuple" => {
-                    self.imports.extend(["invalid", "sequence"]);
-                    let items = ty[1].as_array().unwrap();
-                    out.push_str("  const items = sequence(value);\n");
-                    writeln!(
-                        out,
-                        "  if (items.length !== {}) invalid(\"Invalid Pojoc tuple length\");",
-                        items.len()
-                    )
-                    .unwrap();
-                    if !self.write_fixed_span(
-                        &mut out,
-                        items
-                            .iter()
-                            .enumerate()
-                            .map(|(i, item)| (item, format!("items[{i}]"))),
-                    ) {
-                        for (i, item) in items.iter().enumerate() {
-                            self.write_value(
-                                &mut out,
-                                2,
-                                scope,
-                                item,
-                                &format!("items[{i}]"),
-                                false,
-                            );
-                        }
-                    }
-                }
-                "array" | "delta" => self.write_array(&mut out, scope, ty, false),
-                "map" => {
-                    self.use_symbol("writePairs");
-                    let key = self.write_op(scope, &ty[1], false);
-                    let item = self.write_op(scope, &ty[2], false);
-                    call(
-                        &mut out,
-                        2,
-                        "",
-                        "writePairs",
-                        &["w", "value", "table", &ty[3].to_string(), &key, &item],
-                        ";",
-                    );
-                }
-                tag => unreachable!("unhandled TypeScript writer for {tag}"),
+            }
+            WireType::Array { .. } | WireType::Delta { .. } => {
+                self.write_array(&mut out, scope, ty, false);
+            }
+            WireType::Map { key, value, count } => {
+                self.use_symbol("writePairs");
+                let key = self.write_op(scope, key, false);
+                let item = self.write_op(scope, value, false);
+                let count = js_option_usize(*count);
+                call(
+                    &mut out,
+                    2,
+                    "",
+                    "writePairs",
+                    &["w", "value", "table", &count, &key, &item],
+                    ";",
+                );
             }
         }
         out.push_str("}\n");
@@ -475,9 +500,15 @@ impl Program<'_> {
         f
     }
 
-    fn write_union(&mut self, out: &mut String, scope: usize, ty: &Value) {
+    fn write_union(
+        &mut self,
+        out: &mut String,
+        scope: usize,
+        width: u8,
+        variants: &[UnionVariantPlan],
+    ) {
         self.imports.extend(["invalid", "object", "writeVariant"]);
-        let width = ty[1].to_string();
+        let width = width.to_string();
         out.push_str(
             "  const item = object(value);\n  switch (item.kind) {\n    case \"Unknown\":\n",
         );
@@ -489,11 +520,11 @@ impl Program<'_> {
             &["w", "item.data", "table", &width, "item.discriminant"],
             ";",
         );
-        for var in ty[3].as_array().unwrap() {
-            let kind = string_literal(var[1].as_str().unwrap());
-            let write = self.variant_writer(scope, &var[2]);
+        for var in variants {
+            let kind = string_literal(&var.name);
+            let write = self.variant_writer(scope, &var.payload);
             writeln!(out, "    case {kind}:").unwrap();
-            self.validate(out, 6, &var[2], "item.value", &kind);
+            self.validate(out, 6, &var.payload, "item.value", &kind);
             call(
                 out,
                 6,
@@ -504,7 +535,7 @@ impl Program<'_> {
                     "item.value",
                     "table",
                     &width,
-                    &var[0].to_string(),
+                    &var.discriminant.to_string(),
                     &write,
                 ],
                 ";",
@@ -513,22 +544,19 @@ impl Program<'_> {
         out.push_str("    default:\n      return invalid(\"Invalid Pojoc union kind\");\n  }\n");
     }
 
-    fn variant_writer(&mut self, scope: usize, ty: &Value) -> String {
-        let mut ty = ty;
-        while tag(ty) == "constraint" {
-            ty = &ty[1];
-        }
-        if ty == "string" {
+    fn variant_writer(&mut self, scope: usize, ty: &WireType) -> String {
+        let ty = ty.unwrap_constraints();
+        if ty.is_primitive("string") {
             return self.use_symbol("writeTailString").into();
         }
-        if tag(ty) != "record" {
+        let WireType::Record { wire, current } = ty else {
             return self.write_op(scope, ty, false);
-        }
-        let layout = self.record(scope, ty, true);
+        };
+        let layout = self.record_id(scope, wire);
         let (id, build) = self.reserve(Op::Write, scope, format!("variant:{layout}"));
         let f = format!("__write{id}");
         if build {
-            let write = self.write_record(scope, ty, true);
+            let write = self.write_record(scope, wire, current, true);
             self.use_symbol("object");
             self.functions[id] = format!(
                 "function {f}(w: WriteCursor, value: unknown, table: WriteTable): void {{\n  {write}(w, object(value), table);\n}}\n"
@@ -537,10 +565,16 @@ impl Program<'_> {
         f
     }
 
-    fn read_record(&mut self, scope: usize, ty: &Value, bounded: bool) -> String {
-        let wire = self.wire_record(scope, ty, bounded);
-        let current = self.record(scope, ty, false);
-        if ty[1] == ty[2] {
+    fn read_record(
+        &mut self,
+        scope: usize,
+        wire_key: &str,
+        current_key: &str,
+        bounded: bool,
+    ) -> String {
+        let wire = self.wire_record_id(scope, wire_key, bounded);
+        let current = self.record_id(scope, current_key);
+        if wire_key == current_key {
             return self.read_layout(wire, false, bounded);
         }
         let (id, build) = self.reserve(Op::Read, scope, format!("record:{wire}:{bounded}"));
@@ -555,10 +589,16 @@ impl Program<'_> {
         f
     }
 
-    fn write_record(&mut self, scope: usize, ty: &Value, bounded: bool) -> String {
-        let wire = self.wire_record(scope, ty, bounded);
-        let current = self.record(scope, ty, false);
-        if ty[1] == ty[2] {
+    fn write_record(
+        &mut self,
+        scope: usize,
+        wire_key: &str,
+        current_key: &str,
+        bounded: bool,
+    ) -> String {
+        let wire = self.wire_record_id(scope, wire_key, bounded);
+        let current = self.record_id(scope, current_key);
+        if wire_key == current_key {
             return self.write_layout(wire, false, bounded);
         }
         let (id, build) = self.reserve(Op::Write, scope, format!("record:{wire}:{bounded}"));
@@ -576,31 +616,32 @@ impl Program<'_> {
     pub(super) fn tail_reader(
         &mut self,
         scope: usize,
-        ty: &Value,
-        tail: &Value,
+        ty: &WireType,
+        tail: Tail,
         label: &str,
     ) -> String {
-        let constraint = (tag(ty) == "constraint").then(|| (&ty[2], &ty[3]));
-        if tail[0] == "string" && constraint.is_none() {
+        let constraint = match ty {
+            WireType::Constraint { min, max, .. } => Some((*min, *max)),
+            _ => None,
+        };
+        if tail == Tail::String && constraint.is_none() {
             return self.use_symbol("readTailString").into();
         }
         let key = if constraint.is_some() { label } else { "" };
-        let (id, build) = self.reserve(Op::Read, scope, format!("tail:{ty}:{tail}:{key}"));
+        let (id, build) = self.reserve(Op::Read, scope, format!("tail:{ty:?}:{tail:?}:{key}"));
         let f = format!("__read{id}");
         if build {
             let mut out = format!("function {f}(r: Cursor): unknown {{\n");
-            let kind = tail[0].as_str().unwrap();
-            let count = match kind {
-                "string" => "r.end - r.pos".to_owned(),
-                "strings" => {
+            let count = match tail {
+                Tail::String => "r.end - r.pos".to_owned(),
+                Tail::Strings(limit) => {
                     let count = self.use_symbol("tailStringsCount");
-                    format!("{count}(r, {})", tail[1])
+                    format!("{count}(r, {})", js_option_usize(limit))
                 }
-                "fixedItems" => {
+                Tail::FixedItems(width) => {
                     let count = self.use_symbol("tailArrayCount");
-                    format!("{count}(r, {})", tail[1])
+                    format!("{count}(r, {width})")
                 }
-                _ => unreachable!("unknown bounded tail {kind}"),
             };
             let count = if let Some((min, max)) = constraint {
                 self.use_symbol("validateRange");
@@ -610,38 +651,41 @@ impl Program<'_> {
                     2,
                     "",
                     "validateRange",
-                    &["count", &min.to_string(), &max.to_string(), label],
+                    &["count", &js_option_f64(min), &js_option_f64(max), label],
                     ";",
                 );
                 "count"
             } else {
                 &count
             };
-            match kind {
-                "string" => {
+            match tail {
+                Tail::String => {
                     let read = self.use_symbol("readTailString");
                     writeln!(out, "  return {read}(r);").unwrap();
                 }
-                "strings" => {
+                Tail::Strings(_) => {
                     let read = self.use_symbol("readTailStrings");
                     call(&mut out, 2, "return ", read, &["r", count], ";");
                 }
-                "fixedItems" => {
-                    let ty = unconstrained(ty);
-                    let item = &ty[1];
+                Tail::FixedItems(_) => {
+                    let WireType::Array { item, .. } = ty.unwrap_constraints() else {
+                        unreachable!("fixedItems tail must wrap an array");
+                    };
                     // Only the general object-array reader needs a table.
                     // Positive fixed-width elements cannot contain an intern index.
                     if typed_array(item).is_none()
-                        && !(tag(item) == "record"
-                            && item[1] == item[2]
-                            && self.fixed_layout(self.record(scope, item, true)).is_some())
+                        && !matches!(
+                            item.as_ref(),
+                            WireType::Record { wire, current }
+                                if wire == current
+                                    && self.fixed_layout(self.record_id(scope, wire)).is_some()
+                        )
                     {
                         self.use_symbol("emptyTable");
                         out.push_str("  const table = emptyTable;\n");
                     }
                     self.read_array(&mut out, scope, item, count);
                 }
-                _ => unreachable!(),
             }
             out.push_str("}\n");
             self.functions[id] = out;
@@ -649,19 +693,18 @@ impl Program<'_> {
         f
     }
 
-    pub(super) fn skip_tail(&mut self, tail: &Value) -> String {
-        match tail[0].as_str().unwrap() {
-            "string" => "r.pos = r.end;".into(),
-            "strings" => {
+    pub(super) fn skip_tail(&mut self, tail: Tail) -> String {
+        match tail {
+            Tail::String => "r.pos = r.end;".into(),
+            Tail::Strings(limit) => {
                 let skip = self.use_symbol("skipTailStrings");
-                format!("{skip}(r, {});", tail[1])
+                format!("{skip}(r, {});", js_option_usize(limit))
             }
-            "fixedItems" => {
+            Tail::FixedItems(width) => {
                 let count = self.use_symbol("tailArrayCount");
                 let take = self.use_symbol("takeBytes");
-                format!("{take}(r, {count}(r, {0}) * {0});", tail[1])
+                format!("{take}(r, {count}(r, {width}) * {width});")
             }
-            tag => unreachable!("unknown bounded tail {tag}"),
         }
     }
 
@@ -670,29 +713,29 @@ impl Program<'_> {
         out: &mut String,
         indent: usize,
         scope: usize,
-        ty: &Value,
-        tail: &Value,
+        ty: &WireType,
+        tail: Tail,
         value: &str,
     ) {
-        match tail[0].as_str().unwrap() {
-            "string" => {
+        match tail {
+            Tail::String => {
                 let write = self.use_symbol("writeTailString");
                 call(out, indent, "", write, &["w", value], ";");
             }
-            "strings" => {
+            Tail::Strings(limit) => {
                 let write = self.use_symbol("writeTailStrings");
                 call(
                     out,
                     indent,
                     "",
                     write,
-                    &["w", value, &tail[1].to_string()],
+                    &["w", value, &js_option_usize(limit)],
                     ";",
                 );
             }
-            "fixedItems" => {
-                let ty = unconstrained(ty);
-                let (id, build) = self.reserve(Op::Write, scope, format!("tail:{ty}"));
+            Tail::FixedItems(_) => {
+                let ty = ty.unwrap_constraints();
+                let (id, build) = self.reserve(Op::Write, scope, format!("tail:{ty:?}"));
                 let f = format!("__write{id}");
                 if build {
                     let mut out = format!(
@@ -704,23 +747,32 @@ impl Program<'_> {
                 }
                 call(out, indent, "", &f, &["w", value, "table"], ";");
             }
-            tag => unreachable!("unknown bounded tail {tag}"),
         }
     }
 
-    fn write_array(&mut self, out: &mut String, scope: usize, ty: &Value, omit_count: bool) {
+    fn write_array(&mut self, out: &mut String, scope: usize, ty: &WireType, omit_count: bool) {
+        let (is_delta, item, count) = match ty {
+            WireType::Array { item, count } => (false, item.as_ref(), *count),
+            WireType::Delta { item, count } => (true, item.as_ref(), *count),
+            _ => unreachable!("write_array called on {ty:?}"),
+        };
         if omit_count {
             self.use_symbol("sequence");
             out.push_str("  const items = sequence(value);\n");
         } else {
             self.use_symbol("arrayItems");
-            writeln!(out, "  const items = arrayItems(w, value, {});", ty[2]).unwrap();
+            writeln!(
+                out,
+                "  const items = arrayItems(w, value, {});",
+                js_option_usize(count)
+            )
+            .unwrap();
         }
-        let item = &ty[1];
-        if tag(ty) == "delta" {
+        if is_delta {
             self.use_symbol("encodeDelta");
-            writeln!(out, "  encodeDelta(w, {item}, items);").unwrap();
-        } else if item == "varint32" {
+            let primitive = item.as_primitive().unwrap();
+            writeln!(out, "  encodeDelta(w, \"{primitive}\", items);").unwrap();
+        } else if item.is_primitive("varint32") {
             self.use_symbol("writeVarint32Array");
             out.push_str("  writeVarint32Array(w, items);\n");
         } else {
@@ -734,12 +786,17 @@ impl Program<'_> {
         }
     }
 
-    pub(super) fn skip_statement(&mut self, scope: usize, ty: &Value, historical: bool) -> String {
+    pub(super) fn skip_statement(
+        &mut self,
+        scope: usize,
+        ty: &WireType,
+        historical: bool,
+    ) -> String {
         if let Some((_, width)) = fixed_scalar(ty) {
             self.use_symbol("takeBytes");
             return format!("takeBytes(r, {width});");
         }
-        match ty.as_str() {
+        match ty.as_primitive() {
             Some("string") => {
                 self.use_symbol("takeBytes");
                 let read = self.use_symbol("readLength");
@@ -755,23 +812,28 @@ impl Program<'_> {
             }
             _ => {}
         }
-        let width = match tag(ty) {
-            "bytes" | "bits" | "enum" => Some(&ty[1]),
-            "vfloat" => Some(&ty[3]),
-            _ => None,
-        };
-        if let Some(width) = width {
-            self.use_symbol("takeBytes");
-            return format!("takeBytes(r, {width});");
-        }
-        match tag(ty) {
-            "box" | "constraint" => self.skip_statement(scope, &ty[1], historical),
-            "record" => {
-                let skip = self.skip_layout(self.record(scope, ty, true));
+        match ty {
+            WireType::Bytes(width)
+            | WireType::Bits {
+                wire_width: width, ..
+            }
+            | WireType::VFloat { width, .. } => {
+                self.use_symbol("takeBytes");
+                format!("takeBytes(r, {width});")
+            }
+            WireType::Enum { width, .. } => {
+                self.use_symbol("takeBytes");
+                format!("takeBytes(r, {width});")
+            }
+            WireType::Boxed(inner) | WireType::Constraint { inner, .. } => {
+                self.skip_statement(scope, inner, historical)
+            }
+            WireType::Record { wire, .. } => {
+                let skip = self.skip_layout(self.record_id(scope, wire));
                 format!("{skip}(r);")
             }
-            "import" => {
-                let (scope, version) = self.imported(scope, ty);
+            WireType::Import { alias, version } => {
+                let (scope, version) = self.imported(scope, alias, *version);
                 let skip = self.skip_root(scope, version);
                 format!("{skip}(r);")
             }
@@ -782,62 +844,69 @@ impl Program<'_> {
         }
     }
 
-    fn skip_op(&mut self, scope: usize, ty: &Value, historical: bool) -> String {
-        let (id, build) = self.reserve(Op::Skip, scope, format!("value:{historical}:{ty}"));
+    fn skip_op(&mut self, scope: usize, ty: &WireType, historical: bool) -> String {
+        let (id, build) = self.reserve(Op::Skip, scope, format!("value:{historical}:{ty:?}"));
         let f = format!("__skip{id}");
         if !build {
             return f;
         }
         let mut out = format!("function {f}(r: Cursor): void {{\n");
-        match tag(ty) {
-            "optional" => {
+        match ty {
+            WireType::Optional(inner) => {
                 self.use_symbol("readByte");
-                let skip = self.skip_statement(scope, &ty[1], historical);
+                let skip = self.skip_statement(scope, inner, historical);
                 writeln!(out, "  if (readByte(r)) {skip}").unwrap();
             }
-            "union" => {
+            WireType::Union { width, .. } => {
                 self.use_symbol("takeBytes");
                 let read = self.use_symbol("readLength");
-                writeln!(
-                    out,
-                    "  takeBytes(r, {});\n  takeBytes(r, {read}(r));",
-                    ty[1]
-                )
-                .unwrap();
+                writeln!(out, "  takeBytes(r, {width});\n  takeBytes(r, {read}(r));").unwrap();
             }
-            "tuple" => {
-                for item in ty[1].as_array().unwrap() {
+            WireType::Tuple(items) => {
+                for item in items {
                     let skip = self.skip_statement(scope, item, false);
                     writeln!(out, "  {skip}").unwrap();
                 }
             }
-            "delta" => {
+            WireType::Delta { count, .. } => {
                 self.use_symbol("skipDelta");
-                let count = self.array_count(&ty[2]);
+                let count = self.array_count(*count);
                 writeln!(out, "  skipDelta(r, {count});").unwrap();
             }
-            "array" | "map" => self.skip_collection(&mut out, scope, ty),
-            tag => unreachable!("unhandled TypeScript skip for {tag}"),
+            WireType::Array { item, count } => {
+                self.skip_collection(&mut out, scope, item, None, *count);
+            }
+            WireType::Map { key, value, count } => {
+                self.skip_collection(&mut out, scope, key, Some(value), *count);
+            }
+            _ => unreachable!("unhandled TypeScript skip for {ty:?}"),
         }
         out.push_str("}\n");
         self.functions[id] = out;
         f
     }
 
-    fn skip_collection(&mut self, out: &mut String, scope: usize, ty: &Value) {
-        let map = tag(ty) == "map";
-        let count = self.array_count(&ty[if map { 3 } else { 2 }]);
-        let item = &ty[1];
-        if !map && let Some(ctor) = typed_array(item) {
+    fn skip_collection(
+        &mut self,
+        out: &mut String,
+        scope: usize,
+        item: &WireType,
+        map_value: Option<&WireType>,
+        count: Option<usize>,
+    ) {
+        let count = self.array_count(count);
+        if map_value.is_none()
+            && let Some(ctor) = typed_array(item)
+        {
             self.use_symbol("takeBytes");
             writeln!(out, "  takeBytes(r, {count} * {ctor}.BYTES_PER_ELEMENT);").unwrap();
             return;
         }
         self.use_symbol("limitCollection");
         writeln!(out, "  const count = {count};\n  limitCollection(count);").unwrap();
-        if !map
-            && tag(item) == "record"
-            && let Some(width) = self.fixed_layout(self.record(scope, item, false))
+        if map_value.is_none()
+            && let WireType::Record { wire, .. } = item
+            && let Some(width) = self.fixed_layout(self.record_id(scope, wire))
         {
             self.use_symbol("takeBytes");
             writeln!(out, "  takeBytes(r, count * {width});").unwrap();
@@ -846,19 +915,10 @@ impl Program<'_> {
         out.push_str("  for (let i = 0; i < count; i++) {\n");
         let skip = self.skip_statement(scope, item, false);
         writeln!(out, "    {skip}").unwrap();
-        if map {
-            let skip = self.skip_statement(scope, &ty[2], false);
+        if let Some(value) = map_value {
+            let skip = self.skip_statement(scope, value, false);
             writeln!(out, "    {skip}").unwrap();
         }
         out.push_str("  }\n");
     }
-}
-
-use std::collections::BTreeSet;
-
-fn unconstrained(mut ty: &Value) -> &Value {
-    while tag(ty) == "constraint" {
-        ty = &ty[1];
-    }
-    ty
 }

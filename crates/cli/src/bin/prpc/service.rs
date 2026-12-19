@@ -30,8 +30,7 @@ static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
 });
 static IDENTIFIER: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z_0-9]*$").unwrap());
-pub static WORD_BOUNDARY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([a-z0-9])([A-Z])").unwrap());
+static WORD_BOUNDARY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([a-z0-9])([A-Z])").unwrap());
 
 fn tokens(source: &str) -> impl Iterator<Item = regex::Match<'_>> {
     TOKEN

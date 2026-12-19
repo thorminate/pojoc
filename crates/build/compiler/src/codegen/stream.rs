@@ -1,6 +1,6 @@
 use super::{is_fixed_wire_field, version_uses_intern, wire_fixed_size};
 use super::{stream_hybrid::HybridPlans, writer::CodeWriter};
-use crate::core::types::{ResolvedTypeRef, is_infected, normalize_type};
+use crate::core::types::{CodegenContext, ResolvedTypeRef, normalize_type};
 use crate::schema::ir::ir_types::ResolvedSchema;
 use crate::schema::ir::lineage::{FieldLineage, FieldMapping, VersionLineage};
 
@@ -29,7 +29,8 @@ fn byte_array_layout<'a>(
     Some((tail, prefix_len))
 }
 
-pub(super) fn emit_serve(schema: &ResolvedSchema, fallible_encode: bool, w: &mut CodeWriter) {
+pub(super) fn emit_serve(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
+    let fallible_encode = ctx.fallible_encode(&schema.name_hint);
     let latest = schema.lineage.versions.last().unwrap();
     let latest_tail = byte_array_layout(schema, latest).map(|(tail, _)| tail);
     let versions: Vec<_> = schema
@@ -142,7 +143,7 @@ pub(super) fn emit_serve(schema: &ResolvedSchema, fallible_encode: bool, w: &mut
     w.blank();
 
     let root = &schema.name_hint;
-    let lifetime = if is_infected(root) { "<'_>" } else { "" };
+    let lifetime = if ctx.borrows_input(root) { "<'_>" } else { "" };
     w.line("/// Visit the decoded value from each frame while its payload is available.");
     w.line("pub fn serve_decode(");
     w.indent();

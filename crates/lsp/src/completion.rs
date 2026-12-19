@@ -1,6 +1,6 @@
 use lsp_types::*;
-use pojoc_build::core::types::{is_delta_eligible_str, is_primitive, normalize_type};
-use pojoc_build::schema::ast::*;
+use pojoc_compiler::core::types::{is_delta_eligible_str, is_primitive, normalize_type};
+use pojoc_compiler::schema::ast::*;
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -424,63 +424,68 @@ pub(crate) enum Tok {
 
 pub(crate) fn tokenize_prefix(src: &str) -> Vec<Tok> {
     let mut toks = Vec::new();
-    let bytes = src.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
+    let mut chars = src.char_indices().peekable();
+    while let Some((start, c)) = chars.next() {
         if c == '\n' {
             toks.push(Tok::Newline);
-            i += 1;
             continue;
         }
         if c.is_whitespace() {
-            i += 1;
             continue;
         }
-        if c == '/' && bytes.get(i + 1) == Some(&b'/') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+        if c == '/' && matches!(chars.peek(), Some(&(_, '/'))) {
+            while let Some(&(_, ch)) = chars.peek() {
+                if ch == '\n' {
+                    break;
+                }
+                chars.next();
             }
             continue;
         }
         if c == '"' {
-            i += 1;
-            while i < bytes.len() && bytes[i] as char != '"' {
-                if bytes[i] as char == '\\' {
-                    i += 1;
+            while let Some((_, ch)) = chars.next() {
+                if ch == '\\' {
+                    chars.next();
+                    continue;
                 }
-                i += 1;
+                if ch == '"' {
+                    break;
+                }
             }
-            i += 1;
             continue;
         }
         if c.is_alphabetic() || c == '_' {
-            let start = i;
-            while i < bytes.len()
-                && (bytes[i] as char == '_' || (bytes[i] as char).is_alphanumeric())
-            {
-                i += 1;
+            let mut end = start + c.len_utf8();
+            while let Some(&(idx, ch)) = chars.peek() {
+                if ch == '_' || ch.is_alphanumeric() {
+                    end = idx + ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
             }
-            toks.push(Tok::Ident(src[start..i].to_string()));
+            toks.push(Tok::Ident(src[start..end].to_string()));
             continue;
         }
         if c.is_ascii_digit() {
-            let start = i;
-            while i < bytes.len()
-                && ((bytes[i] as char).is_ascii_digit() || bytes[i] as char == '.')
-            {
-                i += 1;
+            let mut end = start + c.len_utf8();
+            while let Some(&(idx, ch)) = chars.peek() {
+                if ch.is_ascii_digit() || ch == '.' {
+                    end = idx + ch.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
             }
-            toks.push(Tok::Number(src[start..i].to_string()));
+            toks.push(Tok::Number(src[start..end].to_string()));
             continue;
         }
-        if c == ':' && bytes.get(i + 1) == Some(&b':') {
+        if c == ':' && matches!(chars.peek(), Some(&(_, ':'))) {
+            chars.next();
             toks.push(Tok::DoubleColon);
-            i += 2;
             continue;
         }
         toks.push(Tok::Punct(c));
-        i += 1;
     }
     toks
 }
@@ -488,8 +493,7 @@ pub(crate) fn tokenize_prefix(src: &str) -> Vec<Tok> {
 #[derive(Debug, Clone)]
 pub(crate) enum BlockKind {
     Root,
-    #[allow(dead_code)]
-    Schema(String),
+    Schema,
     Version(i128),
     TypeDef(String),
     EnumDef(String),
@@ -563,7 +567,7 @@ pub(crate) fn scan(tokens: &[Tok]) -> ScanState {
 
 fn classify_header(pending: &[Tok]) -> BlockKind {
     match pending {
-        [Tok::Ident(k), Tok::Ident(name), ..] if k == "schema" => BlockKind::Schema(name.clone()),
+        [Tok::Ident(k), Tok::Ident(_), ..] if k == "schema" => BlockKind::Schema,
         [Tok::Ident(k), Tok::Number(n), ..] if k == "version" => {
             BlockKind::Version(n.parse().unwrap_or(0))
         }
@@ -851,7 +855,7 @@ fn determine_ctx(state: &ScanState, idx: &SchemaIndex) -> Ctx {
         }
     }
 
-    if matches!(stack.last(), Some(BlockKind::Schema(_))) && pending.is_empty() {
+    if matches!(stack.last(), Some(BlockKind::Schema)) && pending.is_empty() {
         let next_version = idx
             .fields_before_version
             .keys()
@@ -1881,7 +1885,7 @@ pub(crate) fn cursor_in_line_comment(text: &str, offset: usize) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pojoc_build::schema::{Lexer, Parser};
+    use pojoc_compiler::schema::{Lexer, Parser};
 
     /// `text_with_cursor` must contain exactly one `|`, and must still form a
     /// *complete, parseable* schema once it's stripped out (mirroring how the
@@ -2142,5 +2146,14 @@ schema Test {
         let labels = labels(&items);
         assert!(labels.contains(&"min:"));
         assert!(labels.contains(&"max:"));
+    }
+
+    #[test]
+    fn tokenize_prefix_handles_unicode_identifiers_without_panic() {
+        let toks = tokenize_prefix(
+            "schema Café { // naïve comment\n  version 1 { fields { über: string = \"héllo\" } }",
+        );
+        assert!(toks.contains(&Tok::Ident("Café".to_string())));
+        assert!(toks.contains(&Tok::Ident("über".to_string())));
     }
 }

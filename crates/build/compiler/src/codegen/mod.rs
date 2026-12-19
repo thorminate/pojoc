@@ -1,4 +1,3 @@
-pub mod builder;
 mod decode;
 mod encode;
 mod envelope;
@@ -12,9 +11,7 @@ pub mod typescript;
 pub mod writer;
 
 use crate::core::types::{
-    ResolvedTypeRef, TypeId, WireSize, emit_serde, is_primitive, normalize_type,
-    set_constraint_infected, set_infected, set_intern_infected, set_union_intern_infected,
-    set_union_write_intern_infected, type_info,
+    CodegenContext, ResolvedTypeRef, TypeId, WireSize, is_primitive, normalize_type, type_info,
 };
 use crate::schema::ir::ir_types::{
     DefaultValue, FieldIR, ResolvedSchema, latest_by_name, type_reaches_intern_table,
@@ -80,11 +77,29 @@ pub(crate) fn wire_rank(fl: &FieldLineage) -> u8 {
     }
 }
 
-pub fn generate(schema: &ResolvedSchema) -> String {
-    generate_module(schema, true)
+/// Options for Rust code generation.
+#[derive(Clone, Copy, Debug)]
+pub struct RustOptions {
+    pub emit_serde: bool,
 }
 
-fn generate_module(schema: &ResolvedSchema, export_pluck: bool) -> String {
+impl Default for RustOptions {
+    fn default() -> Self {
+        Self {
+            emit_serde: cfg!(feature = "serde"),
+        }
+    }
+}
+
+pub fn generate(schema: &ResolvedSchema) -> String {
+    generate_with_options(schema, RustOptions::default())
+}
+
+pub fn generate_with_options(schema: &ResolvedSchema, options: RustOptions) -> String {
+    generate_module(schema, true, options)
+}
+
+fn generate_module(schema: &ResolvedSchema, export_pluck: bool, options: RustOptions) -> String {
     let mut w = CodeWriter::default();
 
     w.line("// @generated — do not edit");
@@ -92,71 +107,47 @@ fn generate_module(schema: &ResolvedSchema, export_pluck: bool) -> String {
     w.blank();
     w.line("pub mod runtime { pub use pojoc::*; }");
     w.line("use runtime::*;");
-    if emit_serde() {
+    if options.emit_serde {
         w.line(
             "// Requires `serde` with its `derive` feature and `pojoc` with its `serde` feature.",
         );
     }
     w.blank();
 
-    // types needing <'buf>: hold a lazy field or borrowed &'buf str, directly or transitively; type_info renders these via the thread-local set installed below
-    // includes imported roots under their module-qualified names
-    let infected = compute_lifetime_infected(schema);
-    // nested generate calls for imports swap in their own set and restore ours on return
-    let prev = set_infected(infected.clone());
+    let ctx = CodegenContext {
+        borrows_input: compute_lifetime_infected(schema),
+        fallible_encode: compute_constraint_infected(schema),
+        record_intern: compute_intern_infected(schema),
+        union_read_intern: compute_union_version_intern_infected(schema),
+        union_write_intern: compute_union_write_intern_infected(schema),
+        emit_serde: options.emit_serde,
+    };
 
-    // types whose write_*/encode_vN must return PojocResult<()> because they carry a min:/max: constraint, same thread-local pattern as lifetime infection
-    let constraint_infected = compute_constraint_infected(schema);
-    let prev_constraint = set_constraint_infected(constraint_infected.clone());
+    emit_imported_submodules(schema, options, &mut w);
 
-    // types whose write_*/read_* threads the shared string-interning table because they carry an intern field
-    let intern_infected = compute_intern_infected(schema);
-    let prev_intern = set_intern_infected(intern_infected);
-
-    // per-union-version (not blanket by name, see UNION_INTERN_INFECTED's doc)
-    // whether that specific version's own variant set needs the intern table
-    let union_intern_infected = compute_union_version_intern_infected(schema);
-    let prev_union_intern = set_union_intern_infected(union_intern_infected);
-
-    // write side's distinct criterion, see UNION_WRITE_INTERN_INFECTED's doc
-    let union_write_intern_infected = compute_union_write_intern_infected(schema);
-    let prev_union_write_intern = set_union_write_intern_infected(union_write_intern_infected);
-
-    emit_imported_submodules(schema, &mut w);
-
-    structs::emit_enums(schema, &mut w);
-    structs::emit_structs(schema, &infected, &mut w);
-    structs::emit_bitsets(schema, &mut w);
-    structs::emit_unions(schema, &infected, &mut w);
-    let decoders = decode::emit_decode_functions(schema, &infected, !export_pluck, &mut w);
+    structs::emit_enums(schema, &ctx, &mut w);
+    structs::emit_structs(schema, &ctx, &mut w);
+    structs::emit_bitsets(schema, &ctx, &mut w);
+    structs::emit_unions(schema, &ctx, &mut w);
+    let decoders = decode::emit_decode_functions(schema, &ctx, !export_pluck, &mut w);
     // after decode: reuses its read_*/skip_*/lazy_* helpers
-    seek::emit_seek_functions(schema, &infected, export_pluck, &mut w);
+    seek::emit_seek_functions(schema, &ctx, export_pluck, &mut w);
     emit_dispatcher(
         schema,
         &decoders,
-        &infected,
-        constraint_infected.contains(&schema.name_hint),
+        &ctx.borrows_input,
+        ctx.fallible_encode(&schema.name_hint),
         &mut w,
     );
     w.blank();
-    stream::emit_serve(
-        schema,
-        constraint_infected.contains(&schema.name_hint),
-        &mut w,
-    );
+    stream::emit_serve(schema, &ctx, &mut w);
     w.blank();
-    encode::emit_size_hint_helpers(schema, &mut w);
-    encode::emit_size_hint_vn_functions(schema, &infected, &mut w);
-    encode::emit_encode_helpers(schema, &mut w);
-    encode::emit_encode_vn_functions(schema, &infected, !export_pluck, &mut w);
+    encode::emit_size_hint_helpers(schema, &ctx, &mut w);
+    encode::emit_size_hint_vn_functions(schema, &ctx, &mut w);
+    encode::emit_encode_helpers(schema, &ctx, &mut w);
+    encode::emit_encode_vn_functions(schema, &ctx, !export_pluck, &mut w);
 
-    let result = w.finish();
-    set_infected(prev);
-    set_constraint_infected(prev_constraint);
-    set_intern_infected(prev_intern);
-    set_union_intern_infected(prev_union_intern);
-    set_union_write_intern_infected(prev_union_write_intern);
-    result
+    w.finish()
 }
 
 // per-TypeId (not by name — see UNION_INTERN_INFECTED's doc): whether this
@@ -967,14 +958,14 @@ fn field_type_names(ty: &ResolvedTypeRef, out: &mut Vec<String>) {
     });
 }
 
-fn emit_imported_submodules(schema: &ResolvedSchema, w: &mut CodeWriter) {
+fn emit_imported_submodules(schema: &ResolvedSchema, options: RustOptions, w: &mut CodeWriter) {
     let mut aliases: Vec<&String> = schema.imports.keys().collect();
     aliases.sort();
 
     for alias in aliases {
         let imported = &schema.imports[alias];
         let module = alias.to_snake_case();
-        let body = generate_module(imported, false);
+        let body = generate_module(imported, false, options);
 
         w.line(&format!("pub mod {module} {{"));
         w.indent();

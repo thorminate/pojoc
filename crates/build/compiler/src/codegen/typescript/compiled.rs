@@ -1,7 +1,8 @@
 use super::exports;
 use super::literals::{PRINT_WIDTH, string_literal};
+use super::plan::{FieldPlan, RootPlan, SchemaPlan};
 use super::writers::{CompiledWriter, profile_scalar_writer, wire_version};
-use serde_json::Value;
+use crate::schema::ir::layout::Tail;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -24,13 +25,13 @@ enum Op {
 
 struct Layout<'a> {
     scope: usize,
-    fields: &'a [Value],
+    fields: &'a [FieldPlan],
     checks: bool,
     root: bool,
 }
 
 struct Program<'a> {
-    plans: &'a [Value],
+    plans: &'a [SchemaPlan],
     profile: Option<&'static str>,
     layouts: Vec<Layout<'a>>,
     roots: BTreeMap<(usize, u64), usize>,
@@ -42,7 +43,7 @@ struct Program<'a> {
 }
 
 impl<'a> Program<'a> {
-    fn new(plans: &'a [Value], profile: Option<&'static str>) -> Self {
+    fn new(plans: &'a [SchemaPlan], profile: Option<&'static str>) -> Self {
         let mut program = Self {
             plans,
             profile,
@@ -55,27 +56,26 @@ impl<'a> Program<'a> {
             imports: BTreeSet::new(),
         };
         for (scope, plan) in plans.iter().enumerate() {
-            for (number, root) in plan["roots"].as_object().unwrap() {
-                let version = number.parse().unwrap();
+            for (&version, root) in &plan.roots {
                 let id = program.layouts.len();
                 program.roots.insert((scope, version), id);
                 program.layouts.push(Layout {
                     scope,
-                    fields: fields(root),
-                    checks: *number == plan["latest"],
+                    fields: &root.fields,
+                    checks: version == plan.latest,
                     root: true,
                 });
             }
-            for (plans, records) in [
-                (&plan["records"], &mut program.records),
-                (&plan["bounded"], &mut program.bounded_records),
+            for (entries, records) in [
+                (&plan.records, &mut program.records),
+                (&plan.bounded, &mut program.bounded_records),
             ] {
-                for (key, fields) in plans.as_object().unwrap() {
+                for (key, fields) in entries {
                     let id = program.layouts.len();
-                    records.insert((scope, key), id);
+                    records.insert((scope, key.as_str()), id);
                     program.layouts.push(Layout {
                         scope,
-                        fields: fields.as_array().unwrap(),
+                        fields,
                         checks: true,
                         root: false,
                     });
@@ -118,62 +118,33 @@ impl<'a> Program<'a> {
         }
     }
 
-    fn record(&self, scope: usize, ty: &Value, historical: bool) -> usize {
-        let key = ty[if historical { 1 } else { 2 }].as_str().unwrap();
+    fn record_id(&self, scope: usize, key: &str) -> usize {
         self.records[&(scope, key)]
     }
 
-    fn wire_record(&self, scope: usize, ty: &Value, bounded: bool) -> usize {
-        if bounded
-            && let Some(&layout) = self.bounded_records.get(&(scope, ty[1].as_str().unwrap()))
-        {
+    fn wire_record_id(&self, scope: usize, wire: &str, bounded: bool) -> usize {
+        if bounded && let Some(&layout) = self.bounded_records.get(&(scope, wire)) {
             return layout;
         }
-        self.record(scope, ty, true)
+        self.records[&(scope, wire)]
     }
 
-    fn imported(&self, scope: usize, ty: &Value) -> (usize, u64) {
-        let child = self.plans[scope]["imports"][ty[1].as_str().unwrap()]
-            .as_u64()
-            .unwrap() as usize;
-        (child, ty[2].as_str().unwrap().parse().unwrap())
+    fn imported(&self, scope: usize, alias: &str, version: u64) -> (usize, u64) {
+        let child = self.plans[scope].imports[alias];
+        (child, version)
     }
 
     fn latest(&self, scope: usize) -> u64 {
-        self.plans[scope]["latest"]
-            .as_str()
-            .unwrap()
-            .parse()
-            .unwrap()
+        self.plans[scope].latest
     }
 
-    fn root(&self, scope: usize, version: u64) -> &'a Value {
-        &self.plans[scope]["roots"][version.to_string()]
+    fn root(&self, scope: usize, version: u64) -> &'a RootPlan {
+        &self.plans[scope].roots[&version]
     }
 }
 
-fn fields(root: &Value) -> &[Value] {
-    root["fields"].as_array().unwrap()
-}
-
-fn tag(ty: &Value) -> &str {
-    ty.get(0).and_then(Value::as_str).unwrap_or_default()
-}
-
-fn optional(ty: &Value) -> bool {
-    tag(ty) == "optional"
-}
-
-fn name(field: &Value) -> &str {
-    field["name"].as_str().unwrap()
-}
-
-fn literal(field: &Value) -> String {
-    string_literal(name(field))
-}
-
-fn cast(field: &Value) -> bool {
-    field["cast"] == true
+fn literal(field: &FieldPlan) -> String {
+    string_literal(&field.name)
 }
 
 fn call(out: &mut String, indent: usize, prefix: &str, f: &str, args: &[&str], suffix: &str) {
@@ -192,7 +163,7 @@ fn call(out: &mut String, indent: usize, prefix: &str, f: &str, args: &[&str], s
 
 pub(super) fn emit(
     out: &mut String,
-    plans: &[Value],
+    plans: &[SchemaPlan],
     root: usize,
     profile: Option<&'static str>,
     compact: bool,
@@ -202,18 +173,16 @@ pub(super) fn emit(
     let root_id = p.roots[&(root, current)];
     let root_plan = p.root(root, current);
     let compiled = profile
-        .filter(|_| root_plan["fixedSize"].is_null())
-        .and_then(|profile| {
-            CompiledWriter::new(root_plan, &plans[root]["records"], current, profile)
-        });
+        .filter(|_| root_plan.fixed_size.is_none())
+        .and_then(|profile| CompiledWriter::new(root_plan, &plans[root].records, current, profile));
 
     out.push_str("\n// Codec entry points.\n");
     if let Some(writer) = &compiled {
         p.imports.extend(writer.imports());
-        writer.emit(out, current, root_plan["intern"] == true);
+        writer.emit(out, current, root_plan.intern);
     }
     p.emit_exports(out, root, current, compiled.is_some());
-    p.emit_access(out, root_id, root_plan["intern"] == true, compact);
+    p.emit_access(out, root_id, root_plan.intern, compact);
     out.push_str("\n// Generated wire layouts and version conversions.\n");
     for function in p.functions {
         out.push('\n');
@@ -230,7 +199,7 @@ impl Program<'_> {
         if build {
             let mut out = format!("function {f}(r: Cursor): Obj {{\n");
             let read = self.read_layout(layout, false, bounded);
-            let intern = self.root(scope, version)["intern"] == true;
+            let intern = self.root(scope, version).intern;
             let table = if intern {
                 format!("{}(r)", self.use_symbol("readTable"))
             } else {
@@ -256,7 +225,7 @@ impl Program<'_> {
         let (id, build) = self.reserve(Op::Write, scope, format!("root:{version}:{payload}"));
         let f = format!("__write{id}");
         if build {
-            let intern = self.root(scope, version)["intern"].to_string();
+            let intern = self.root(scope, version).intern.to_string();
             let writer = self.write_layout(layout, false, !payload);
             let latest = self.latest(scope);
             let mut out = if payload {
@@ -301,7 +270,7 @@ impl Program<'_> {
         writer: &str,
     ) {
         let root = self.root(scope, version);
-        if let Some(payload_size) = root["fixedSize"].as_u64() {
+        if let Some(payload_size) = root.fixed_size {
             let header = super::super::envelope::version_bytes(version);
             let size = payload_size + header.len() as u64;
             let encode = self.use_symbol("encodeFixedPayload");
@@ -319,12 +288,10 @@ impl Program<'_> {
                 ";",
             );
         } else {
-            let intern = root["intern"].to_string();
+            let intern = root.intern.to_string();
             let encode = self.use_symbol("encodeCompiledPayload");
             let version = wire_version(version);
-            let capacity = root["initialCapacity"]
-                .as_u64()
-                .map(|size| size.to_string());
+            let capacity = root.initial_capacity.map(|size| size.to_string());
             let mut args = vec![value, &version, &intern, writer];
             args.extend(capacity.as_deref());
             call(out, 2, "return ", encode, &args, ";");
@@ -359,10 +326,10 @@ export function encodePayloadForVersion(
             };
             writeln!(out, "    case {version}n:").unwrap();
             // A required tail string can be the entire bounded payload.
-            if let [field] = fields(root)
-                && root["intern"] == false
-                && field["ty"] == "string"
-                && tag(&field["tail"]) == "string"
+            if let [field] = root.fields.as_slice()
+                && !root.intern
+                && field.ty.is_primitive("string")
+                && field.tail == Some(Tail::String)
             {
                 let encode = self.use_symbol("encodeTailString");
                 let value = format!("{input}[{}]", literal(field));
@@ -371,10 +338,10 @@ export function encodePayloadForVersion(
             }
             let encode = self.use_symbol("encodeBoundedPayload");
             let writer = self.write_layout(layout, false, true);
-            let intern = root["intern"].to_string();
-            let capacity = root["fixedSize"]
-                .as_u64()
-                .or_else(|| root["initialCapacity"].as_u64())
+            let intern = root.intern.to_string();
+            let capacity = root
+                .fixed_size
+                .or_else(|| root.initial_capacity.map(u64::from))
                 .map(|size| size.to_string());
             let mut args = vec![input.as_str(), &intern, &writer];
             args.extend(capacity.as_deref());
@@ -408,7 +375,7 @@ export function decodePayloadForVersion(
         let f = format!("__skip{id}");
         if build {
             let mut out = format!("function {f}(r: Cursor): void {{\n");
-            if self.root(scope, version)["intern"] == true {
+            if self.root(scope, version).intern {
                 let skip = self.use_symbol("skipTable");
                 writeln!(out, "  {skip}(r);").unwrap();
             }
@@ -439,7 +406,7 @@ export function decodePayloadForVersion(
             .collect();
         writeln!(out, "\nexport const version = {current}n;").unwrap();
         for v in std::iter::once(current).chain(versions.iter().copied()) {
-            if !self.root(scope, v)["fixedSize"].is_null() {
+            if self.root(scope, v).fixed_size.is_some() {
                 let bytes = super::super::envelope::version_bytes(v);
                 let bytes: Vec<_> = bytes.iter().map(u8::to_string).collect();
                 let args: Vec<_> = bytes.iter().map(String::as_str).collect();
@@ -456,15 +423,16 @@ export function decodePayloadForVersion(
                 writeln!(out, "const {} = {bytes:?} as const;", wire_version(v)).unwrap();
             }
         }
-        let fixed_size = self.root(scope, current)["fixedSize"].as_u64();
+        let fixed_size = self.root(scope, current).fixed_size;
         let current_size =
             fixed_size.map_or_else(|| "undefined".to_owned(), |size| size.to_string());
         out.push_str(
             "\nfunction __fixedSize(value: bigint): number | undefined {\n  switch (value) {\n",
         );
         for v in std::iter::once(current).chain(versions.iter().copied()) {
-            let size = self.root(scope, v)["fixedSize"]
-                .as_u64()
+            let size = self
+                .root(scope, v)
+                .fixed_size
                 .map_or_else(|| "undefined".to_owned(), |size| size.to_string());
             writeln!(out, "    case {v}n:\n      return {size};").unwrap();
         }

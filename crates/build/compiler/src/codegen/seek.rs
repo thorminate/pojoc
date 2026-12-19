@@ -23,7 +23,7 @@ use super::{
     emit_constraint_guard, field_is_lifetime_infected, is_fixed_wire_field, version_uses_intern,
     wire_fixed_size, wire_rank,
 };
-use crate::core::types::{ResolvedTypeRef, is_bulk_castable_scalar, type_info};
+use crate::core::types::{CodegenContext, ResolvedTypeRef, is_bulk_castable_scalar, type_info};
 use crate::schema::ir::ir_types::{FieldIR, ResolvedSchema, type_reaches_intern_table};
 use crate::schema::ir::lineage::{FieldLineage, FieldMapping, VersionLineage};
 use heck::{ToSnakeCase, ToUpperCamelCase};
@@ -31,7 +31,7 @@ use std::collections::HashSet;
 
 pub fn emit_seek_functions(
     schema: &ResolvedSchema,
-    infected: &HashSet<String>,
+    ctx: &CodegenContext,
     export_pluck: bool,
     w: &mut CodeWriter,
 ) {
@@ -42,7 +42,7 @@ pub fn emit_seek_functions(
 
     for target in &targets {
         if let Some(alias) = seek_type_alias(target) {
-            let ty = raw_seek_type(target);
+            let ty = raw_seek_type(target, ctx);
             let lifetime = if ty.contains("'buf") { "<'buf>" } else { "" };
             w.line("#[doc(hidden)]");
             w.line(&format!("pub type {alias}{lifetime} = {ty};"));
@@ -52,17 +52,17 @@ pub fn emit_seek_functions(
 
     for target in &targets {
         for vl in &schema.lineage.versions {
-            emit_seek_vn_field(schema, vl, target, infected, w);
+            emit_seek_vn_field(schema, vl, target, ctx, w);
             w.blank();
         }
-        emit_seek_dispatcher(schema, target, infected, w);
+        emit_seek_dispatcher(schema, target, ctx, w);
         w.blank();
     }
 
-    emit_seek_all(schema, &targets, infected, w);
+    emit_seek_all(schema, &targets, ctx, w);
 
     if export_pluck {
-        emit_seek_subset(schema, &targets, infected, w);
+        emit_seek_subset(schema, &targets, ctx, w);
     }
 }
 
@@ -109,16 +109,16 @@ pub(super) fn seek_type_alias(target: &FieldIR) -> Option<String> {
     Some(format!("__Seek{name}Field{id}"))
 }
 
-pub(super) fn raw_seek_type(target: &FieldIR) -> String {
+pub(super) fn raw_seek_type(target: &FieldIR, ctx: &CodegenContext) -> String {
     if target.lazy {
-        format!("LazyView<'buf, {}>", type_info(&target.ty).rust_type)
+        format!("LazyView<'buf, {}>", ctx.type_info(&target.ty).rust_type)
     } else {
-        type_info(&target.ty).rust_type
+        ctx.type_info(&target.ty).rust_type
     }
 }
 
-fn rust_type_of(target: &FieldIR) -> String {
-    let ty = raw_seek_type(target);
+fn rust_type_of(target: &FieldIR, ctx: &CodegenContext) -> String {
+    let ty = raw_seek_type(target, ctx);
     match seek_type_alias(target) {
         Some(alias) if ty.contains("'buf") => format!("{alias}<'buf>"),
         Some(alias) => alias,
@@ -129,9 +129,9 @@ fn rust_type_of(target: &FieldIR) -> String {
 // `__start: usize` leaves the buffer as the only reference parameter, so the
 // output lifetime elides — naming it would just draw clippy::needless_lifetimes
 // in the generated crate
-fn seek_return_type(target: &FieldIR, infected: &HashSet<String>) -> String {
-    let ty = rust_type_of(target);
-    if target.lazy || field_is_lifetime_infected(&target.ty, target.lazy, infected) {
+fn seek_return_type(target: &FieldIR, ctx: &CodegenContext) -> String {
+    let ty = rust_type_of(target, ctx);
+    if target.lazy || field_is_lifetime_infected(&target.ty, target.lazy, &ctx.borrows_input) {
         ty.replace("'buf", "'_")
     } else {
         ty
@@ -195,12 +195,12 @@ fn emit_seek_vn_field(
     schema: &ResolvedSchema,
     vl: &VersionLineage,
     target: &FieldIR,
-    infected: &HashSet<String>,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let v = vl.version;
     let name = &target.name;
-    let ret = seek_return_type(target, infected);
+    let ret = seek_return_type(target, ctx);
 
     let found = lineage_for(vl, name);
 
@@ -242,7 +242,7 @@ fn emit_seek_vn_field(
             let (blast, rest) = blast_split(vl);
 
             if wire_rank(fl) == 0 {
-                emit_fixed_target_read(schema, &blast, fl, w);
+                emit_fixed_target_read(schema, &blast, fl, ctx, w);
             } else {
                 let total = fixed_total(&blast);
                 if total > 0 {
@@ -251,7 +251,7 @@ fn emit_seek_vn_field(
                          if __end > __buf.len() {{ return Err(Error::UnexpectedEof); }} *__pos = __end; }}"
                     ));
                 }
-                emit_tail_walk_to(schema, vl, &rest, fl, name, fast, w);
+                emit_tail_walk_to(schema, vl, &rest, fl, fast, ctx, w);
             }
 
             emit_constraint_guard(target, name, w);
@@ -269,6 +269,7 @@ fn emit_fixed_target_read(
     schema: &ResolvedSchema,
     blast: &[&FieldLineage],
     target_fl: &FieldLineage,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let offset: usize = blast
@@ -288,7 +289,7 @@ fn emit_fixed_target_read(
     }
     w.line("// SAFETY: the check above validated the target's whole extent.");
 
-    emit_fixed_field_read(schema, target_fl, w);
+    emit_fixed_field_read(schema, target_fl, ctx, w);
 }
 
 // skips the tail up to the target, then reads it exactly as decode_vN would.
@@ -299,8 +300,8 @@ fn emit_tail_walk_to(
     vl: &VersionLineage,
     rest: &[&FieldLineage],
     target_fl: &FieldLineage,
-    name: &str,
     fast_intern: bool,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let mut optional_counter = 0usize;
@@ -313,21 +314,22 @@ fn emit_tail_walk_to(
     }
 
     if fast_intern {
+        let name = target_name_of(target_fl).expect("seek target has a mapping");
         emit_bare_interned_read(name, w);
         return;
     }
 
     if let Some(tail) = vl.tail_for(target_fl.field_id) {
-        emit_tail_field_read(schema, target_fl, tail, &mut optional_counter, w);
+        emit_tail_field_read(schema, target_fl, tail, &mut optional_counter, ctx, w);
     } else if let ResolvedTypeRef::Optional(inner) = &target_fl.source_ty {
         let byte_idx = optional_counter / 8;
         let bit_idx = optional_counter % 8;
         w.line(&format!(
             "let __present = (__header[{byte_idx}] & (1 << {bit_idx})) != 0;"
         ));
-        emit_field_mapping_arm(schema, target_fl, inner, "__present", w);
+        emit_field_mapping_arm(schema, target_fl, inner, "__present", ctx, w);
     } else {
-        emit_field_read(schema, target_fl, w);
+        emit_field_read(schema, target_fl, ctx, w);
     }
 }
 
@@ -341,11 +343,11 @@ pub(super) fn emit_bare_interned_read(name: &str, w: &mut CodeWriter) {
 fn emit_seek_dispatcher(
     schema: &ResolvedSchema,
     target: &FieldIR,
-    infected: &HashSet<String>,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let name = &target.name;
-    let ret = seek_return_type(target, infected);
+    let ret = seek_return_type(target, ctx);
 
     w.line("#[allow(dead_code)]");
     w.line(&format!(
@@ -359,7 +361,7 @@ fn emit_seek_dispatcher(
     w.line("}");
     w.blank();
     w.line("#[doc(hidden)]");
-    let ret = rust_type_of(target);
+    let ret = rust_type_of(target, ctx);
     let (generics, envelope_lt) = bounded_seek_lifetime(&ret);
     w.line(&format!(
         "pub fn __seek_bounded_{name}{generics}(envelope: &Envelope<{envelope_lt}>) -> PojocResult<{ret}> {{"
@@ -391,14 +393,14 @@ pub(super) fn bounded_seek_lifetime(ret: &str) -> (&'static str, &'static str) {
 fn emit_seek_all(
     schema: &ResolvedSchema,
     targets: &[&FieldIR],
-    infected: &HashSet<String>,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let name = &schema.name_hint;
     let struct_name = format!("{name}Seek");
     let needs_lt = targets
         .iter()
-        .any(|t| t.lazy || field_is_lifetime_infected(&t.ty, t.lazy, infected));
+        .any(|t| t.lazy || field_is_lifetime_infected(&t.ty, t.lazy, &ctx.borrows_input));
     let (struct_lt, ret_lt) = if needs_lt {
         ("<'buf>", "<'_>")
     } else {
@@ -409,14 +411,14 @@ fn emit_seek_all(
     w.line(&format!("pub struct {struct_name}{struct_lt} {{"));
     w.indent();
     for t in targets {
-        w.line(&format!("pub {}: {},", t.name, rust_type_of(t)));
+        w.line(&format!("pub {}: {},", t.name, rust_type_of(t, ctx)));
     }
     w.dedent();
     w.line("}");
     w.blank();
 
     for vl in &schema.lineage.versions {
-        emit_seek_all_vn(schema, vl, targets, &struct_name, ret_lt, w);
+        emit_seek_all_vn(schema, vl, targets, &struct_name, ret_lt, ctx, w);
         w.blank();
     }
 
@@ -446,6 +448,7 @@ fn emit_seek_all_vn(
     targets: &[&FieldIR],
     struct_name: &str,
     ret_lt: &str,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let v = vl.version;
@@ -509,7 +512,7 @@ fn emit_seek_all_vn(
                 w.line(&format!("*__pos = __blast_start + {offset};"));
             }
             w.line("// SAFETY: checked directly above.");
-            emit_fixed_field_read(schema, fl, w);
+            emit_fixed_field_read(schema, fl, ctx, w);
         }
         offset += size;
     }
@@ -549,7 +552,7 @@ fn emit_seek_all_vn(
                 let name = target_name_of(fl).expect("tail target has a mapping");
                 emit_bare_interned_read(name, w);
             } else if let Some(tail) = vl.tail_for(fl.field_id) {
-                emit_tail_field_read(schema, fl, tail, &mut optional_counter, w);
+                emit_tail_field_read(schema, fl, tail, &mut optional_counter, ctx, w);
             } else if let ResolvedTypeRef::Optional(inner) = &fl.source_ty {
                 let byte_idx = optional_counter / 8;
                 let bit_idx = optional_counter % 8;
@@ -557,9 +560,9 @@ fn emit_seek_all_vn(
                 w.line(&format!(
                     "let __present = (__header[{byte_idx}] & (1 << {bit_idx})) != 0;"
                 ));
-                emit_field_mapping_arm(schema, fl, inner, "__present", w);
+                emit_field_mapping_arm(schema, fl, inner, "__present", ctx, w);
             } else {
-                emit_field_read(schema, fl, w);
+                emit_field_read(schema, fl, ctx, w);
             }
         } else {
             emit_ordered_skip(fl, &mut optional_counter, w);
@@ -659,7 +662,7 @@ fn no_bit_test(indices: &[usize]) -> String {
 fn emit_seek_subset(
     schema: &ResolvedSchema,
     targets: &[&FieldIR],
-    infected: &HashSet<String>,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let words = mask_words(targets.len());
@@ -667,7 +670,7 @@ fn emit_seek_subset(
     let params = params.join(", ");
     let needs_lt = targets
         .iter()
-        .any(|t| t.lazy || field_is_lifetime_infected(&t.ty, t.lazy, infected));
+        .any(|t| t.lazy || field_is_lifetime_infected(&t.ty, t.lazy, &ctx.borrows_input));
     let (struct_lt, ret_lt) = if needs_lt {
         ("<'buf>", "<'_>")
     } else {
@@ -699,7 +702,11 @@ fn emit_seek_subset(
     w.line(&format!("pub struct __PluckOut{struct_lt} {{"));
     w.indent();
     for t in targets {
-        w.line(&format!("pub {}: Option<{}>,", t.name, rust_type_of(t)));
+        w.line(&format!(
+            "pub {}: Option<{}>,",
+            t.name,
+            rust_type_of(t, ctx)
+        ));
     }
     w.dedent();
     w.line("}");
@@ -710,7 +717,7 @@ fn emit_seek_subset(
     for vl in &schema.lineage.versions {
         let mut body = CodeWriter::default();
         body.indent = w.indent + 1;
-        legacy_skips |= emit_seek_subset_body(schema, vl, targets, &mut body);
+        legacy_skips |= emit_seek_subset_body(schema, vl, targets, ctx, &mut body);
         walks.insert(vl.version, body);
     }
     let walks = walks.into_groups();
@@ -759,7 +766,7 @@ fn emit_seek_subset(
     w.line("}");
     w.blank();
 
-    let nested_paths = super::nested_seek::emit_paths(schema, targets, w);
+    let nested_paths = super::nested_seek::emit_paths(schema, targets, ctx, w);
     emit_pluck_macro(&schema.name_hint, words, nested_paths, w);
 }
 
@@ -860,6 +867,7 @@ fn emit_seek_subset_body(
     schema: &ResolvedSchema,
     vl: &VersionLineage,
     targets: &[&FieldIR],
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) -> bool {
     let v = vl.version;
@@ -929,7 +937,7 @@ fn emit_seek_subset_body(
                 w.line(&format!("*__pos = __blast_start + {offset};"));
             }
             w.line("// SAFETY: checked directly above.");
-            emit_fixed_field_read(schema, fl, w);
+            emit_fixed_field_read(schema, fl, ctx, w);
             emit_constraint_guard(t, &t.name, w);
             w.line(&format!("__out_{} = Some({});", t.name, t.name));
             w.dedent();
@@ -993,16 +1001,16 @@ fn emit_seek_subset_body(
                 emit_bare_interned_read(name, w);
             } else if let Some(tail) = vl.tail_for(fl.field_id) {
                 let mut bit = optional_counter;
-                emit_tail_field_read(schema, fl, tail, &mut bit, w);
+                emit_tail_field_read(schema, fl, tail, &mut bit, ctx, w);
             } else if let ResolvedTypeRef::Optional(inner) = &fl.source_ty {
                 let byte_idx = optional_counter / 8;
                 let bit_idx = optional_counter % 8;
                 w.line(&format!(
                     "let __present = (__header[{byte_idx}] & (1 << {bit_idx})) != 0;"
                 ));
-                emit_field_mapping_arm(schema, fl, inner, "__present", w);
+                emit_field_mapping_arm(schema, fl, inner, "__present", ctx, w);
             } else {
-                emit_field_read(schema, fl, w);
+                emit_field_read(schema, fl, ctx, w);
             }
             emit_constraint_guard(t, name, w);
             w.line(&format!("__out_{name} = Some({name});"));

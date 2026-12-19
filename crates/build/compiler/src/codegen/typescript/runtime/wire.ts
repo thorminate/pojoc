@@ -1,4 +1,4 @@
-import type { Cursor, CursorOps, Input, ReadTable } from "./types.js";
+import type { Cursor, Input, ReadTable } from "./types.js";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -360,15 +360,6 @@ function resolveIntern(
   }
 }
 
-const cursorReads: CursorOps = {
-  take: takeBytes,
-  view: cursorView,
-  varint32: readVarint32,
-  varint: readVarint,
-  string: readString,
-  intern: readIntern,
-};
-
 function limitCollection(count: number): void {
   // Variable-size values can consume zero bytes, so byte bounds alone cannot
   // rule out a huge number of objects in an otherwise tiny envelope.
@@ -410,38 +401,6 @@ function readTableOffsetEntries(r: Cursor, count: number): ReadTable {
 const emptyTable: ReadTable = [];
 
 type Envelope = Cursor & { version: bigint };
-
-function openEnvelope(
-  input: Input,
-  offset: number,
-  current: bigint,
-  shortVersion: number,
-): Envelope {
-  const data = input instanceof Uint8Array ? input : new Uint8Array(input);
-  if (!Number.isSafeInteger(offset) || offset < 0 || offset > data.length)
-    invalid("Invalid Pojoc offset");
-  const currentVersion = data[offset] === shortVersion;
-  const firstLength = data[offset + 1];
-  if (currentVersion && firstLength !== undefined && firstLength < 128) {
-    const pos = offset + 2;
-    const size = firstLength;
-    if (size > data.length - pos) invalid("Unexpected end of Pojoc payload");
-    return { data, view: undefined, pos, end: pos + size, version: current };
-  }
-  const envelope = {
-    data,
-    view: undefined,
-    pos: currentVersion ? offset + 1 : offset,
-    end: data.length,
-    version: current,
-  };
-  if (!currentVersion) envelope.version = readVarint(envelope);
-  const size = readVarint32(envelope);
-  if (size > envelope.end - envelope.pos)
-    invalid("Unexpected end of Pojoc payload");
-  envelope.end = envelope.pos + size;
-  return envelope;
-}
 
 function openSchemaEnvelope(
   input: Input,
@@ -525,15 +484,12 @@ export {
   readSeekString,
   readIntern,
   resolveIntern,
-  cursorReads,
   limitCollection,
   tableLength,
   readTable,
   readTableEntries,
   readTableOffsets,
-  readTableOffsetEntries,
   emptyTable,
-  openEnvelope,
   openSchemaEnvelope,
   openTwoByteSchemaEnvelope,
 };

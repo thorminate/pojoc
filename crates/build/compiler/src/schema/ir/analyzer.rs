@@ -4,7 +4,7 @@ use super::lineage::SchemaLineage;
 use super::resolver::*;
 use crate::core::types::*;
 use crate::schema::ast::*;
-use crate::schema::error::{AnalysisError, SchemaWarning};
+use crate::schema::error::{AnalysisError, IntRangeBounds, SchemaWarning};
 use crate::schema::span::Span;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -171,7 +171,6 @@ impl<'a> SchemaAnalyzer<'a> {
         }
     }
 
-    #[allow(clippy::result_large_err)]
     pub fn run(&mut self) -> Result<(), AnalysisError> {
         self.check_no_schema_name_collision()?;
         self.check_no_reserved_name_collision()?;
@@ -192,7 +191,6 @@ impl<'a> SchemaAnalyzer<'a> {
     /// a self-referential struct cycle produces an infinite-size rust type unless
     /// broken by a box<T> somewhere in the cycle. left unchecked this only fails
     /// much later at rustc with no pojoc-level diagnostic, so catch it here
-    #[allow(clippy::result_large_err)]
     fn check_no_unboxed_recursion(&self) -> Result<(), AnalysisError> {
         // struct-typed refs reachable from ty without crossing a box<>, Boxed not unwrapped
         // since it's the one thing that legitimately breaks a cycle
@@ -277,7 +275,6 @@ impl<'a> SchemaAnalyzer<'a> {
     /// the root struct is named after ast.name in the same rust namespace as every
     /// declared type/enum/union/bitset, so a declaration reusing that name would
     /// silently produce two conflicting definitions in the generated code
-    #[allow(clippy::result_large_err)]
     fn check_no_schema_name_collision(&self) -> Result<(), AnalysisError> {
         for version in &self.ast.versions {
             for block in &version.blocks {
@@ -324,7 +321,6 @@ impl<'a> SchemaAnalyzer<'a> {
 
     /// box is a compiler builtin, a user declaring `type box<T>` would silently
     /// shadow it, so reject the name up front
-    #[allow(clippy::result_large_err)]
     fn check_no_reserved_name_collision(&self) -> Result<(), AnalysisError> {
         for version in &self.ast.versions {
             for block in &version.blocks {
@@ -341,7 +337,6 @@ impl<'a> SchemaAnalyzer<'a> {
         Ok(())
     }
 
-    #[allow(clippy::result_large_err)]
     fn drain_pending_generics(&mut self) -> Result<(), AnalysisError> {
         while let Some(item) = self.pending_generics.pop() {
             let (fields, const_fields) =
@@ -363,7 +358,6 @@ impl<'a> SchemaAnalyzer<'a> {
         Ok(())
     }
 
-    #[allow(clippy::result_large_err)]
     fn collect_types(&mut self) -> Result<(), AnalysisError> {
         for version in &self.ast.versions {
             for block in &version.blocks {
@@ -399,7 +393,6 @@ impl<'a> SchemaAnalyzer<'a> {
         Ok(())
     }
 
-    #[allow(clippy::result_large_err)]
     fn collect_enums(&mut self) -> Result<(), AnalysisError> {
         for version in &self.ast.versions {
             for block in &version.blocks {
@@ -546,7 +539,6 @@ impl<'a> SchemaAnalyzer<'a> {
         }
     }
 
-    #[allow(clippy::result_large_err)]
     fn collect_unions(&mut self) -> Result<(), AnalysisError> {
         for version in &self.ast.versions {
             for block in &version.blocks {
@@ -675,7 +667,6 @@ impl<'a> SchemaAnalyzer<'a> {
         Ok(())
     }
 
-    #[allow(clippy::result_large_err)]
     fn resolve_union_variants(
         &mut self,
         variants: &[UnionVariantAst],
@@ -697,7 +688,6 @@ impl<'a> SchemaAnalyzer<'a> {
             .collect()
     }
 
-    #[allow(clippy::result_large_err)]
     fn collect_bitsets(&mut self) -> Result<(), AnalysisError> {
         for version in &self.ast.versions {
             for block in &version.blocks {
@@ -807,7 +797,6 @@ impl<'a> SchemaAnalyzer<'a> {
 
     /// computes the unresolved shape of type name at the latest version <= version.
     /// span/line are only used for the "no such type" error, pass the usage site
-    #[allow(clippy::result_large_err)]
     fn template_shape(
         &mut self,
         name: &str,
@@ -832,7 +821,6 @@ impl<'a> SchemaAnalyzer<'a> {
     /// version) so repeated lookups return the same FieldIds instead of fresh ones.
     /// recurses through extends chains only, never field types, so self-referential
     /// fields can't loop; the chain is strictly version-decreasing and finite
-    #[allow(clippy::result_large_err)]
     fn build_shape(
         &mut self,
         td: &TypeDefAst,
@@ -1008,7 +996,6 @@ impl<'a> SchemaAnalyzer<'a> {
 
     /// resolves a merged TemplateShape into concrete FieldIR/ResolvedConst values,
     /// substituting subst into every field type. subst is empty for non-generic types
-    #[allow(clippy::result_large_err)]
     fn instantiate_shape(
         &mut self,
         shape: &TemplateShape,
@@ -1117,7 +1104,6 @@ impl<'a> SchemaAnalyzer<'a> {
         Ok((fields, const_fields))
     }
 
-    #[allow(clippy::result_large_err)]
     fn process_version(&mut self, v: &VersionAst) -> Result<(), AnalysisError> {
         let mut ctx = self.current.take().unwrap_or(VersionContext {
             version: v.version,
@@ -1156,7 +1142,6 @@ impl<'a> SchemaAnalyzer<'a> {
         Ok(())
     }
 
-    #[allow(clippy::result_large_err)]
     fn handle_fields(
         &mut self,
         f: &FieldsAst,
@@ -1211,7 +1196,6 @@ impl<'a> SchemaAnalyzer<'a> {
         Ok(())
     }
 
-    #[allow(clippy::result_large_err)]
     fn handle_diff(
         &mut self,
         diff: &[DiffAst],
@@ -1530,7 +1514,6 @@ impl<'a> SchemaAnalyzer<'a> {
         Ok(())
     }
 
-    #[allow(clippy::result_large_err)]
     fn coerce_value(
         &self,
         value: DefaultValue,
@@ -1844,7 +1827,6 @@ impl<'a> SchemaAnalyzer<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::result_large_err)]
     fn coerce_map_pairs(
         &self,
         pairs: Vec<(DefaultValue, DefaultValue)>,
@@ -1865,7 +1847,6 @@ impl<'a> SchemaAnalyzer<'a> {
             .collect()
     }
 
-    #[allow(clippy::result_large_err)]
     fn coerce_default(
         &self,
         default: Option<DefaultValue>,
@@ -1882,7 +1863,6 @@ impl<'a> SchemaAnalyzer<'a> {
             .map(Some)
     }
 
-    #[allow(clippy::result_large_err)]
     fn resolve(
         &mut self,
         ty: &TypeAst,
@@ -2233,7 +2213,7 @@ impl<'a> SchemaAnalyzer<'a> {
                         })?;
 
                 let max_ver = schema.versions.iter().map(|v| v.version).max().unwrap_or(0);
-                if *import_version > max_ver {
+                if !schema.versions.iter().any(|v| v.version == *import_version) {
                     return Err(AnalysisError::ImportVersionOutOfRange {
                         alias: alias.clone(),
                         version: *import_version,
@@ -2260,7 +2240,6 @@ impl<'a> SchemaAnalyzer<'a> {
         }
     }
 
-    #[allow(clippy::result_large_err)]
     pub fn finish(mut self) -> Result<ResolvedSchema, AnalysisError> {
         if self.version_states.is_empty() {
             return Err(AnalysisError::NoVersions {
@@ -2335,7 +2314,6 @@ impl<'a> SchemaAnalyzer<'a> {
     }
 }
 
-#[allow(clippy::result_large_err)]
 fn coerce_scalar(
     value: DefaultValue,
     name: &str,
@@ -2381,7 +2359,6 @@ fn coerce_scalar(
     }
 }
 
-#[allow(clippy::result_large_err)]
 fn check_int_range(
     ty: &str,
     n: i128,
@@ -2406,10 +2383,11 @@ fn check_int_range(
     if n < lo || n > hi {
         return Err(AnalysisError::IntDefaultOutOfRange {
             field: field_name.to_string(),
-            value: n,
-            min: lo,
-            max: hi,
-            type_name: ty.to_string(),
+            bounds: Box::new(IntRangeBounds {
+                value: n,
+                min: lo,
+                max: hi,
+            }),
             version,
             span,
             line,
@@ -2418,7 +2396,6 @@ fn check_int_range(
     Ok(())
 }
 
-#[allow(clippy::result_large_err)]
 fn type_mismatch<T>(
     expected: &str,
     got: &DefaultValue,
@@ -2435,7 +2412,6 @@ fn type_mismatch<T>(
     })
 }
 
-#[allow(clippy::result_large_err)]
 fn resolve_const(field: &ConstFieldAst, version: i128) -> Result<ResolvedConst, AnalysisError> {
     let span = field.span;
     let line = field.line;
@@ -2507,7 +2483,6 @@ fn resolve_const(field: &ConstFieldAst, version: i128) -> Result<ResolvedConst, 
     })
 }
 
-#[allow(clippy::result_large_err)]
 /// rejects a field retype with no sound cast (see `retype_is_supported`)
 /// instead of letting it reach codegen and fail to compile.
 fn check_type_update(
@@ -2528,9 +2503,9 @@ fn check_type_update(
         other => mangle_type_ref(other),
     };
     Err(AnalysisError::IncompatibleStructRetype {
-        field: field_name.to_string(),
-        old_type: type_label(old_ty),
-        new_type: type_label(new_ty),
+        field: field_name.into(),
+        old_type: type_label(old_ty).into(),
+        new_type: type_label(new_ty).into(),
         version,
         span,
         line,
@@ -2590,16 +2565,64 @@ fn retype_is_supported(old_ty: &ResolvedTypeRef, new_ty: &ResolvedTypeRef) -> bo
     }
 }
 
-/// true if `a` and `b` render to the identical generated Rust type (not
+/// True if `a` and `b` map to the identical Rust representation (not
 /// necessarily structural/wire-format equality, e.g. `[T]` vs `[T](delta)`).
 fn same_rust_type(a: &ResolvedTypeRef, b: &ResolvedTypeRef) -> bool {
-    type_info(a).rust_type == type_info(b).rust_type
+    use ResolvedTypeRef::*;
+    fn peel(mut ty: &ResolvedTypeRef) -> &ResolvedTypeRef {
+        loop {
+            match ty {
+                ResolvedTypeRef::Constrained { inner, .. } | ResolvedTypeRef::Interned(inner) => {
+                    ty = inner;
+                }
+                _ => return ty,
+            }
+        }
+    }
+    match (peel(a), peel(b)) {
+        (Scalar(x), Scalar(y)) => match (primitive_info(&x.name), primitive_info(&y.name)) {
+            (Some(px), Some(py)) => px.rust_type == py.rust_type,
+            (None, None) => x.name == y.name,
+            _ => false,
+        },
+        (VFloat { .. }, VFloat { .. }) => true,
+        (VFloat { .. }, Scalar(s)) | (Scalar(s), VFloat { .. }) => normalize_type(&s.name) == "f32",
+        (Enum(x, _), Enum(y, _)) | (Bitset(x, _), Bitset(y, _)) | (Union(x), Union(y)) => {
+            x.name == y.name
+        }
+        (Array(x) | DeltaArray(x), Array(y) | DeltaArray(y)) => same_rust_type(x, y),
+        (
+            FixedArray(x, nx) | FixedDeltaArray(x, nx),
+            FixedArray(y, ny) | FixedDeltaArray(y, ny),
+        ) => nx == ny && same_rust_type(x, y),
+        (FixedString(nx), FixedString(ny)) => nx == ny,
+        (Map(xk, xv), Map(yk, yv)) => same_rust_type(xk, yk) && same_rust_type(xv, yv),
+        (FixedMap(xk, xv, nx), FixedMap(yk, yv, ny)) => {
+            nx == ny && same_rust_type(xk, yk) && same_rust_type(xv, yv)
+        }
+        (Tuple(xs), Tuple(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_rust_type(x, y))
+        }
+        (Optional(x), Optional(y)) | (Boxed(x), Boxed(y)) => same_rust_type(x, y),
+        (
+            ImportedSchema {
+                alias: ax,
+                root_name: rx,
+                ..
+            },
+            ImportedSchema {
+                alias: ay,
+                root_name: ry,
+                ..
+            },
+        ) => ax == ay && rx == ry,
+        _ => false,
+    }
 }
 
 /// applies a child type def's diff ops to an inherited field/const list at the
 /// AST level, same semantics as the old collect_extended_type but on unresolved
 /// TypeAst so it can run before a generic template's params are known
-#[allow(clippy::result_large_err)]
 fn apply_template_diff_ops(
     type_name: &str,
     ops: &[DiffAst],

@@ -279,9 +279,43 @@ pub fn skip_tail_strings(
     Ok(())
 }
 
+/// Maximum element count permitted for a single variable-length collection,
+/// matching the TypeScript runtime's object decode budget.
+pub const MAX_COLLECTION_ELEMENTS: usize = 16_777_216;
+
 #[inline]
 pub fn read_array_len(buf: &[u8], pos: &mut usize) -> PojocResult<usize> {
     usize::try_from(read_varint64(buf, pos)?).map_err(|_| Error::InvalidLength)
+}
+
+/// Reads a variable-length collection count, validates it against the element
+/// budget and remaining input bytes (`min_elem_bytes` per item), and returns
+/// `(count, initial_capacity)` with capped upfront allocation.
+#[inline]
+pub fn read_collection_len(
+    buf: &[u8],
+    pos: &mut usize,
+    min_elem_bytes: usize,
+) -> PojocResult<(usize, usize)> {
+    let count = read_array_len(buf, pos)?;
+    if count > MAX_COLLECTION_ELEMENTS {
+        return Err(Error::InvalidLength);
+    }
+    let remaining = buf.len().saturating_sub(*pos);
+    if min_elem_bytes > 0 {
+        let needed = count
+            .checked_mul(min_elem_bytes)
+            .ok_or(Error::InvalidLength)?;
+        if needed > remaining {
+            return Err(Error::UnexpectedEof);
+        }
+    }
+    let cap = if min_elem_bytes > 0 {
+        count.min(4096)
+    } else {
+        count.min(1024)
+    };
+    Ok((count, cap))
 }
 
 // lets whole arrays of these scalars be bulk-cast via bytemuck instead of

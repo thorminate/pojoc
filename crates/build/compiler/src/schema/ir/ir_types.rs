@@ -163,14 +163,6 @@ impl ResolvedEnum {
             .map(|v| v.wire_value)
     }
 
-    pub fn next_wire_value(&self) -> u32 {
-        self.variants
-            .iter()
-            .map(|v| v.wire_value)
-            .max()
-            .map_or(0, |m| m + 1)
-    }
-
     /// smallest unsigned width (1/2/4 bytes) that can hold every wire value
     /// this enum declares, including the compiler-injected `Unknown = 0`.
     pub fn byte_width(&self) -> u8 {
@@ -211,13 +203,6 @@ pub struct ResolvedBitset {
 impl ResolvedBitset {
     pub fn byte_width(&self) -> usize {
         self.variants.len().div_ceil(8)
-    }
-    pub fn backing_type(&self) -> &'static str {
-        match self.byte_width() {
-            1 => "u8",
-            2 => "u16",
-            _ => "u32",
-        }
     }
 }
 

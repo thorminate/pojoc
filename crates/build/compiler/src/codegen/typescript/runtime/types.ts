@@ -26,14 +26,6 @@ type Cursor = {
 };
 // An entry is either a decoded string or the offset of its length prefix.
 type ReadTable = (string | number)[];
-type CursorOps = {
-  take(r: Cursor, count: number): number;
-  view(r: Cursor): DataView;
-  varint32(r: Cursor, extendedLength?: boolean): number;
-  varint(r: Cursor): bigint;
-  string(r: Cursor): string;
-  intern(r: Cursor, table: ReadTable): string;
-};
 type Obj = Record<string, unknown>;
 type Input = Uint8Array | ArrayBuffer;
 type Version = number | bigint;
@@ -42,7 +34,6 @@ export type {
   Primitive,
   FixedScalar,
   Cursor,
-  CursorOps,
   ReadTable,
   Obj,
   Input,

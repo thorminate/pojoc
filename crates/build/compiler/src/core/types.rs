@@ -1,102 +1,65 @@
 use heck::ToSnakeCase;
-use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
-thread_local! {
-    // infected type names render with <'buf> everywhere they nest (arrays,
-    // maps, tuples, generics, imports), not just as a direct struct field.
-    // set once per generate() call, single-threaded per call.
-    static INFECTED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-
-    // mirrors INFECTED, but for a different codegen decision: an infected
-    // type's write_*/encode_vN returns PojocResult<()> instead of (), so
-    // callers need a `?` appended.
-    static CONSTRAINT_INFECTED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
-
-    // mirrors INFECTED; an infected type's write_*/read_* gains an extra
-    // __interner/__table param threading the shared string table.
-    static INTERN_INFECTED: RefCell<HashSet<TypeId>> = RefCell::new(HashSet::new());
-
-    // unlike INTERN_INFECTED (blanket by name, fine for named structs which
-    // only ever have one nested read_foo/write_foo), a union gets one codec
-    // function *per resolved version* (read_foo_vN/write_foo_vN), each frozen
-    // at that version's own variant set — so whether a specific version's
-    // codec needs the intern-table param is tracked per TypeId (name+version),
-    // not by name alone. Mirrors the "don't retroactively add a table to an
-    // old wire version" precision version_uses_intern already has for the
-    // root schema. This is the *read* side's criterion: read_foo_vN only ever
-    // needs to decode discriminants that version's own historical variant set
-    // could have produced.
-    static UNION_INTERN_INFECTED: RefCell<HashSet<TypeId>> = RefCell::new(HashSet::new());
-
-    // the *write* side's criterion, a distinct (usually larger) set from
-    // UNION_INTERN_INFECTED's read side: because the generated Rust enum only
-    // has one (latest) shape, write_foo_vN's match is exhaustive over the
-    // *latest* variant set (falling back to DiscriminantOverflow for variants
-    // whose discriminant doesn't fit this version's frozen width) — so it
-    // needs the table if any variant it can actually still encode (latest,
-    // width-filtered) uses intern, not just the ones this version originally
-    // declared.
-    static UNION_WRITE_INTERN_INFECTED: RefCell<HashSet<TypeId>> = RefCell::new(HashSet::new());
-
-    // whether to emit Serialize/Deserialize derives/impls in generated code.
-    // defaults to pojoc-build's own "serde" cargo feature (matching build.rs
-    // consumers, who control it that way) but callers that generate code at
-    // runtime for varying consumers — namely pojoc-cli — can override it per
-    // call with set_emit_serde() instead of needing a separate compile of
-    // pojoc-build per desired setting.
-    static EMIT_SERDE: Cell<bool> = const { Cell::new(cfg!(feature = "serde")) };
+/// Per-schema properties and generation options threaded explicitly through
+/// Rust codegen.
+#[derive(Debug, Clone)]
+pub struct CodegenContext {
+    /// Types whose generated Rust representation carries `<'buf>`.
+    pub borrows_input: HashSet<String>,
+    /// Types whose `write_*`/`encode_vN` returns `PojocResult<()>` because of
+    /// `min:`/`max:` constraints.
+    pub fallible_encode: HashSet<String>,
+    /// Named records whose `read_*`/`write_*` threads the shared string intern
+    /// table.
+    pub record_intern: HashSet<TypeId>,
+    /// Union versions whose `read_*_vN` needs the intern table (based on that
+    /// version's own historical variants).
+    pub union_read_intern: HashSet<TypeId>,
+    /// Union versions whose `write_*_vN` needs the intern table (based on the
+    /// latest width-compatible variants it can still encode).
+    pub union_write_intern: HashSet<TypeId>,
+    /// Whether to emit `Serialize`/`Deserialize` derives and impls.
+    pub emit_serde: bool,
 }
 
-pub fn set_infected(names: HashSet<String>) -> HashSet<String> {
-    INFECTED.with(|c| c.replace(names))
+impl Default for CodegenContext {
+    fn default() -> Self {
+        Self {
+            borrows_input: HashSet::new(),
+            fallible_encode: HashSet::new(),
+            record_intern: HashSet::new(),
+            union_read_intern: HashSet::new(),
+            union_write_intern: HashSet::new(),
+            emit_serde: cfg!(feature = "serde"),
+        }
+    }
 }
 
-pub fn is_infected(name: &str) -> bool {
-    INFECTED.with(|c| c.borrow().contains(name))
-}
+impl CodegenContext {
+    pub fn borrows_input(&self, name: &str) -> bool {
+        self.borrows_input.contains(name)
+    }
 
-pub fn set_constraint_infected(names: HashSet<String>) -> HashSet<String> {
-    CONSTRAINT_INFECTED.with(|c| c.replace(names))
-}
+    pub fn fallible_encode(&self, name: &str) -> bool {
+        self.fallible_encode.contains(name)
+    }
 
-pub fn is_constraint_infected(name: &str) -> bool {
-    CONSTRAINT_INFECTED.with(|c| c.borrow().contains(name))
-}
+    pub fn record_uses_intern(&self, id: &TypeId) -> bool {
+        self.record_intern.contains(id)
+    }
 
-pub fn set_intern_infected(names: HashSet<TypeId>) -> HashSet<TypeId> {
-    INTERN_INFECTED.with(|c| c.replace(names))
-}
+    pub fn union_read_uses_intern(&self, id: &TypeId) -> bool {
+        self.union_read_intern.contains(id)
+    }
 
-pub fn is_intern_infected(id: &TypeId) -> bool {
-    INTERN_INFECTED.with(|c| c.borrow().contains(id))
-}
+    pub fn union_write_uses_intern(&self, id: &TypeId) -> bool {
+        self.union_write_intern.contains(id)
+    }
 
-pub fn set_union_intern_infected(ids: HashSet<TypeId>) -> HashSet<TypeId> {
-    UNION_INTERN_INFECTED.with(|c| c.replace(ids))
-}
-
-pub fn is_union_intern_infected(id: &TypeId) -> bool {
-    UNION_INTERN_INFECTED.with(|c| c.borrow().contains(id))
-}
-
-pub fn set_union_write_intern_infected(ids: HashSet<TypeId>) -> HashSet<TypeId> {
-    UNION_WRITE_INTERN_INFECTED.with(|c| c.replace(ids))
-}
-
-pub fn is_union_write_intern_infected(id: &TypeId) -> bool {
-    UNION_WRITE_INTERN_INFECTED.with(|c| c.borrow().contains(id))
-}
-
-/// Overrides whether generated code emits Serialize/Deserialize, returning
-/// the previous value so callers can restore it afterward. Defaults to
-/// pojoc-build's own "serde" cargo feature until set.
-pub fn set_emit_serde(value: bool) -> bool {
-    EMIT_SERDE.with(|c| c.replace(value))
-}
-
-pub fn emit_serde() -> bool {
-    EMIT_SERDE.with(|c| c.get())
+    pub fn type_info(&self, ty: &ResolvedTypeRef) -> TypeInfo {
+        type_info_with(ty, &self.borrows_input)
+    }
 }
 
 pub(crate) fn record_codec_name(id: &TypeId) -> String {
@@ -349,10 +312,16 @@ pub(crate) fn width_prim_names(width: u8) -> (&'static str, &'static str, &'stat
 }
 
 pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
+    type_info_with(ty, &HashSet::new())
+}
+
+pub fn type_info_with(ty: &ResolvedTypeRef, borrows_input: &HashSet<String>) -> TypeInfo {
     match ty {
-        ResolvedTypeRef::Scalar(id) if is_primitive(&id.name) => scalar_info(&id.name),
+        ResolvedTypeRef::Scalar(id) if is_primitive(&id.name) => {
+            scalar_info(&id.name, borrows_input)
+        }
         ResolvedTypeRef::Scalar(id) => {
-            let mut info = scalar_info(&id.name);
+            let mut info = scalar_info(&id.name, borrows_input);
             let suffix = format!("_v{}", id.version);
             info.read_fn.push_str(&suffix);
             info.write_fn.push_str(&suffix);
@@ -377,7 +346,7 @@ pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
             // one codec per resolved union version; the TypeId's version picks which.
             let lower = format!("{}_v{}", id.name.to_snake_case(), id.version);
             // helper fn names stay lifetime-free; the lifetime is inferred at the call site
-            let rust_type = if is_infected(&id.name) {
+            let rust_type = if borrows_input.contains(&id.name) {
                 format!("{}<'buf>", id.name)
             } else {
                 id.name.clone()
@@ -428,7 +397,7 @@ pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
         },
 
         ResolvedTypeRef::FixedArray(inner, n) => {
-            let i = type_info(inner);
+            let i = type_info_with(inner, borrows_input);
             TypeInfo {
                 wire_size: match i.wire_size {
                     WireSize::Fixed(s) => WireSize::Fixed(s * n),
@@ -444,7 +413,7 @@ pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
         }
 
         ResolvedTypeRef::Array(inner) => {
-            let i = type_info(inner);
+            let i = type_info_with(inner, borrows_input);
             let skip_stmt = if let ResolvedTypeRef::Scalar(id) = inner.as_ref()
                 && is_bulk_castable_scalar(&id.name)
                 && let WireSize::Fixed(width) = i.wire_size
@@ -479,7 +448,7 @@ pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
         }
 
         ResolvedTypeRef::DeltaArray(inner) => {
-            let i = type_info(inner);
+            let i = type_info_with(inner, borrows_input);
             TypeInfo {
                 wire_size: WireSize::Variable,
                 rust_type: format!("PojocVec<{}>", i.rust_type),
@@ -492,7 +461,7 @@ pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
         }
 
         ResolvedTypeRef::FixedDeltaArray(inner, n) => {
-            let i = type_info(inner);
+            let i = type_info_with(inner, borrows_input);
             TypeInfo {
                 wire_size: WireSize::Variable,
                 rust_type: format!("[{}; {n}]", i.rust_type),
@@ -508,7 +477,10 @@ pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
         }
 
         ResolvedTypeRef::Map(k, v) => {
-            let (ki, vi) = (type_info(k), type_info(v));
+            let (ki, vi) = (
+                type_info_with(k, borrows_input),
+                type_info_with(v, borrows_input),
+            );
             TypeInfo {
                 wire_size: WireSize::Variable,
                 rust_type: format!("PojocMap<{}, {}>", ki.rust_type, vi.rust_type),
@@ -524,7 +496,10 @@ pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
         }
 
         ResolvedTypeRef::FixedMap(k, v, n) => {
-            let (ki, vi) = (type_info(k), type_info(v));
+            let (ki, vi) = (
+                type_info_with(k, borrows_input),
+                type_info_with(v, borrows_input),
+            );
             TypeInfo {
                 wire_size: if let WireSize::Fixed(k) = ki.wire_size {
                     if let WireSize::Fixed(v) = vi.wire_size {
@@ -550,7 +525,10 @@ pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
         }
 
         ResolvedTypeRef::Tuple(elems) => {
-            let infos: Vec<_> = elems.iter().map(type_info).collect();
+            let infos: Vec<_> = elems
+                .iter()
+                .map(|e| type_info_with(e, borrows_input))
+                .collect();
             // a tuple is fixed-width only if every element is fixed-width and Copy.
             // FixedMap is fixed-size but not Copy, so a tuple containing one stays
             // Variable to avoid an invalid [default; N] init.
@@ -612,7 +590,7 @@ pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
         },
 
         ResolvedTypeRef::Optional(inner) => {
-            let i = type_info(inner);
+            let i = type_info_with(inner, borrows_input);
             let inner_stmt = strip_redundant_braces(&i.skip_stmt);
             TypeInfo {
                 wire_size: WireSize::Variable,
@@ -626,7 +604,7 @@ pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
         }
 
         ResolvedTypeRef::Boxed(inner) => {
-            let i = type_info(inner);
+            let i = type_info_with(inner, borrows_input);
             // clippy's box_default lint wants `Box::default()` over
             // `Box::new(X::default())` — sound whenever the inner default is
             // itself a bare `X::default()` call, since Box<T> is Default for
@@ -650,10 +628,10 @@ pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
 
         // constraints are transparent to type_info; codegen inspects the bounds
         // separately (compute_constraint_infected, encode.rs/decode.rs guards)
-        ResolvedTypeRef::Constrained { inner, .. } => type_info(inner),
+        ResolvedTypeRef::Constrained { inner, .. } => type_info_with(inner, borrows_input),
 
         ResolvedTypeRef::Interned(inner) => {
-            let i = type_info(inner);
+            let i = type_info_with(inner, borrows_input);
             TypeInfo {
                 wire_size: WireSize::Variable,
                 rust_type: i.rust_type,
@@ -674,7 +652,7 @@ pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
             let module = alias.to_snake_case();
             // an infected imported root is tracked in INFECTED under its module-qualified name
             let qualified = format!("{module}::{root_name}");
-            let rust_type = if is_infected(&qualified) {
+            let rust_type = if borrows_input.contains(&qualified) {
                 format!("{qualified}<'buf>")
             } else {
                 qualified.clone()
@@ -692,7 +670,7 @@ pub fn type_info(ty: &ResolvedTypeRef) -> TypeInfo {
     }
 }
 
-fn scalar_info(name: &str) -> TypeInfo {
+fn scalar_info(name: &str, borrows_input: &HashSet<String>) -> TypeInfo {
     let name = normalize_type(name);
     if let Some(primitive) = primitive_info(name) {
         let read_fn = format!("read_{name}");
@@ -713,7 +691,7 @@ fn scalar_info(name: &str) -> TypeInfo {
 
     let lower = name.to_snake_case();
     // Helper names stay lifetime-free. The call site infers the lifetime.
-    let rust_type = if is_infected(name) {
+    let rust_type = if borrows_input.contains(name) {
         format!("{name}<'buf>")
     } else {
         name.into()

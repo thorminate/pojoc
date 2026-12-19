@@ -1,11 +1,11 @@
 use crate::completion::{
     BlockKind, SchemaIndex, Tok, cursor_in_line_comment, scan, tokenize_prefix,
 };
-use pojoc_build::core::types::TypeId;
-use pojoc_build::schema::ast::TypeAst;
-use pojoc_build::schema::ir::ir_types;
-use pojoc_build::schema::ir::ir_types::*;
-use pojoc_build::schema::render::{
+use pojoc_compiler::core::types::TypeId;
+use pojoc_compiler::schema::ast::TypeAst;
+use pojoc_compiler::schema::ir::ir_types;
+use pojoc_compiler::schema::ir::ir_types::*;
+use pojoc_compiler::schema::render::{
     render_default_value, render_modifiers, render_type_ref, rust_type_to_schema,
 };
 use std::collections::HashMap;
@@ -43,18 +43,22 @@ pub fn hover_for_position(
 }
 
 fn word_at(text: &str, offset: usize) -> Option<(String, usize, usize)> {
-    let bytes = text.as_bytes();
-    let offset = offset.min(bytes.len());
-    let is_ident = |b: u8| (b as char).is_alphanumeric() || b == b'_';
+    let offset = text.floor_char_boundary(offset);
+    let is_ident = |c: char| c.is_alphanumeric() || c == '_';
 
-    let mut start = offset;
-    while start > 0 && is_ident(bytes[start - 1]) {
-        start -= 1;
-    }
-    let mut end = offset;
-    while end < bytes.len() && is_ident(bytes[end]) {
-        end += 1;
-    }
+    let start = text[..offset]
+        .char_indices()
+        .rev()
+        .take_while(|&(_, c)| is_ident(c))
+        .last()
+        .map_or(offset, |(idx, _)| idx);
+
+    let end = text[offset..]
+        .char_indices()
+        .take_while(|&(_, c)| is_ident(c))
+        .last()
+        .map_or(offset, |(idx, c)| offset + idx + c.len_utf8());
+
     if start == end {
         return None;
     }
@@ -435,8 +439,8 @@ fn render_bitset_signature(name: &str, b: &ResolvedBitset) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pojoc_build::schema::ir::analyzer::SchemaAnalyzer;
-    use pojoc_build::schema::{Lexer, Parser};
+    use pojoc_compiler::schema::ir::analyzer::SchemaAnalyzer;
+    use pojoc_compiler::schema::{Lexer, Parser};
 
     /// `text_with_cursor` must contain exactly one `|` marking the hover
     /// position, and must form a complete, analyzable schema once stripped.
@@ -834,5 +838,19 @@ schema Test {
         .expect("expected hover on a field added via extends diff");
         assert!(md.contains("label: string"), "{md}");
         assert!(md.contains("A human-readable tag."), "{md}");
+    }
+
+    #[test]
+    fn word_at_handles_unicode_identifiers_without_panic() {
+        let line = "  café_naïve: string";
+        assert_eq!(
+            word_at(line, 4).map(|(w, _, _)| w).as_deref(),
+            Some("café_naïve")
+        );
+        // Mid-UTF-8-codepoint byte offset must floor cleanly without panicking.
+        assert_eq!(
+            word_at(line, 6).map(|(w, _, _)| w).as_deref(),
+            Some("café_naïve")
+        );
     }
 }

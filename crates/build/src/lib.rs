@@ -17,14 +17,10 @@ pub use pojoc_compiler::{codegen, core, schema};
 #[cfg(feature = "macros")]
 pub use pojoc_build_macros::schema;
 
+pub use codegen::RustOptions;
 pub use codegen::typescript::{
     GenerationOptions as TypeScriptOptions, RuntimeProfile as TypeScriptRuntime,
 };
-
-/// Overrides whether generated code emits `Serialize`/`Deserialize`, for
-/// callers that decide this per invocation rather than via the `serde` cargo
-/// feature. Returns the previous value.
-pub use core::types::set_emit_serde;
 
 use std::ffi::OsStr;
 use std::io;
@@ -72,12 +68,11 @@ impl Error {
 /// Compiles a single `.pojoc` file, writing `out_dir/<stem>.rs`. Returns the path written to.
 pub fn compile(schema: impl AsRef<Path>, out_dir: impl AsRef<Path>) -> Result<PathBuf, Error> {
     let schema_path = schema.as_ref();
+    let out_dir = out_dir.as_ref();
     let resolved = resolve_for_build(schema_path)?;
-    let out_path = out_dir
-        .as_ref()
-        .join(schema_stem(schema_path)?)
-        .with_extension("rs");
-    write_generated(&out_path, codegen::generate(&resolved))?;
+    let out_path = output_path(out_dir, schema_path, ".rs")?;
+    let code = codegen::generate(&resolved);
+    write_if_changed(out_dir, &out_path, code)?;
     Ok(out_path)
 }
 
@@ -106,9 +101,7 @@ pub fn compile_typescript(
     let schema_path = schema.as_ref();
     let out_dir = out_dir.as_ref();
     let resolved = resolve_for_build(schema_path)?;
-    let mut file_name = schema_stem(schema_path)?.to_os_string();
-    file_name.push(".ts");
-    let out_path = out_dir.join(file_name);
+    let out_path = output_path(out_dir, schema_path, ".ts")?;
     let code =
         codegen::typescript::generate_with_options(&resolved, options).map_err(|source| {
             Error::TypeScript {
@@ -116,13 +109,7 @@ pub fn compile_typescript(
                 source,
             }
         })?;
-    if std::fs::read(&out_path).as_deref().ok() != Some(code.as_bytes()) {
-        std::fs::create_dir_all(out_dir).map_err(|source| Error::Write {
-            path: out_dir.to_path_buf(),
-            source,
-        })?;
-        write_generated(&out_path, code)?;
-    }
+    write_if_changed(out_dir, &out_path, code)?;
     Ok(out_path)
 }
 
@@ -158,6 +145,23 @@ fn schema_stem(schema_path: &Path) -> Result<&OsStr, Error> {
         .ok_or_else(|| Error::NoFileStem(schema_path.to_path_buf()))
 }
 
+fn output_path(out_dir: &Path, schema_path: &Path, suffix: &str) -> Result<PathBuf, Error> {
+    let mut file_name = schema_stem(schema_path)?.to_os_string();
+    file_name.push(suffix);
+    Ok(out_dir.join(file_name))
+}
+
+fn write_if_changed(out_dir: &Path, out_path: &Path, code: String) -> Result<(), Error> {
+    if std::fs::read(out_path).as_deref().ok() != Some(code.as_bytes()) {
+        std::fs::create_dir_all(out_dir).map_err(|source| Error::Write {
+            path: out_dir.to_path_buf(),
+            source,
+        })?;
+        write_generated(out_path, code)?;
+    }
+    Ok(())
+}
+
 fn write_generated(out_path: &Path, code: String) -> Result<(), Error> {
     std::fs::write(out_path, code).map_err(|source| Error::Write {
         path: out_path.to_path_buf(),
@@ -175,15 +179,21 @@ pub fn compile_dir(
     let out_dir = out_dir.as_ref();
     println!("cargo:rerun-if-changed={}", schema_dir.display());
 
-    let mut entries: Vec<PathBuf> = std::fs::read_dir(schema_dir)
-        .map_err(|source| Error::ReadDir {
-            path: schema_dir.to_path_buf(),
-            source,
-        })?
-        .filter_map(|entry| entry.ok())
-        .map(|entry| entry.path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "pojoc"))
-        .collect();
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(schema_dir).map_err(|source| Error::ReadDir {
+        path: schema_dir.to_path_buf(),
+        source,
+    })? {
+        let path = entry
+            .map_err(|source| Error::ReadDir {
+                path: schema_dir.to_path_buf(),
+                source,
+            })?
+            .path();
+        if path.extension().is_some_and(|ext| ext == "pojoc") {
+            entries.push(path);
+        }
+    }
     entries.sort();
 
     entries

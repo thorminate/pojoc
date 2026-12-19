@@ -1,36 +1,34 @@
 use super::super::literals::data_key;
+use super::super::plan::{FieldPlan, WireType};
 use super::super::readers::{emit_fixed_read, fixed_scalar};
-use super::{Op, Program, call, cast, literal, name, optional};
-use serde_json::Value;
+use super::{Op, Program, call, literal};
 use std::fmt::Write;
 
 pub(super) struct Field<'a> {
-    pub(super) spec: &'a Value,
-    pub(super) ty: &'a Value,
+    pub(super) spec: &'a FieldPlan,
+    pub(super) ty: &'a WireType,
     pub(super) bit: Option<usize>,
 }
 
-pub(super) fn members(fields: &[Value]) -> Vec<Field<'_>> {
+pub(super) fn members(fields: &[FieldPlan]) -> Vec<Field<'_>> {
     let mut bits = 0;
     fields
         .iter()
-        .map(|spec| {
-            let ty = &spec["ty"];
-            if optional(ty) {
+        .map(|spec| match &spec.ty {
+            WireType::Optional(inner) => {
                 let bit = bits;
                 bits += 1;
                 Field {
                     spec,
-                    ty: &ty[1],
+                    ty: inner,
                     bit: Some(bit),
                 }
-            } else {
-                Field {
-                    spec,
-                    ty,
-                    bit: None,
-                }
             }
+            ty => Field {
+                spec,
+                ty,
+                bit: None,
+            },
         })
         .collect()
 }
@@ -43,15 +41,15 @@ pub(super) fn bitmap(fields: &[Field<'_>]) -> usize {
         .div_ceil(8)
 }
 
-fn layout_key(fields: &[Value], retain_names: bool, bounded: bool) -> String {
+fn layout_key(fields: &[FieldPlan], retain_names: bool, bounded: bool) -> String {
     let mut key = String::new();
     for field in fields {
         if retain_names {
-            write!(key, "{}:", field["name"]).unwrap();
+            write!(key, "{:?}:", field.name).unwrap();
         }
-        write!(key, "{}:{};", field["ty"], cast(field)).unwrap();
-        if bounded && !field["tail"].is_null() {
-            write!(key, "{}", field["tail"]).unwrap();
+        write!(key, "{:?}:{};", field.ty, field.cast).unwrap();
+        if bounded && let Some(tail) = field.tail {
+            write!(key, "{tail:?}").unwrap();
         }
     }
     key
@@ -62,7 +60,7 @@ impl Program<'_> {
         self.layouts[layout]
             .fields
             .iter()
-            .map(|f| fixed_scalar(&f["ty"]).map(|(_, width)| width))
+            .map(|f| fixed_scalar(&f.ty).map(|(_, width)| width))
             .sum::<Option<usize>>()
             .filter(|width| *width > 0)
     }
@@ -77,9 +75,8 @@ impl Program<'_> {
             let mut out = format!("function {f}(r: Cursor, p0: number): Obj {{\n");
             let mut offset = 0;
             for (i, field) in fields.iter().enumerate() {
-                let ty = &field["ty"];
-                self.emit_fixed(&mut out, ty, i, 0, offset);
-                offset += fixed_scalar(ty).unwrap().1;
+                self.emit_fixed(&mut out, &field.ty, i, 0, offset);
+                offset += fixed_scalar(&field.ty).unwrap().1;
             }
             emit_record(&mut out, fields);
             out.push_str("}\n");
@@ -91,12 +88,12 @@ impl Program<'_> {
     pub(super) fn emit_fixed(
         &mut self,
         out: &mut String,
-        ty: &Value,
+        ty: &WireType,
         i: usize,
         start: usize,
         offset: usize,
     ) {
-        if matches!(ty.as_str(), Some("u64" | "i64" | "f32" | "f64")) {
+        if matches!(ty.as_primitive(), Some("u64" | "i64" | "f32" | "f64")) {
             self.use_symbol("cursorView");
         }
         emit_fixed_read(out, ty, i, start, offset);
@@ -151,10 +148,10 @@ impl Program<'_> {
                 }
             } else {
                 let field = &layout_fields[index];
-                let historical = cast(field.spec);
+                let historical = field.spec.cast;
                 let (read, args) = self.member_reader(scope, field, bounded, historical);
                 let validation = checks
-                    && (!bounded || field.spec["tail"].is_null())
+                    && (!bounded || field.spec.tail.is_none())
                     && self.has_validation(field.ty);
                 if let Some(bit) = field.bit {
                     let byte = bit / 8;
@@ -183,7 +180,7 @@ impl Program<'_> {
                         self.validate(
                             &mut out,
                             2,
-                            &fields[index]["ty"],
+                            &fields[index].ty,
                             &format!("v{index}"),
                             &literal(field.spec),
                         );
@@ -270,11 +267,10 @@ impl Program<'_> {
             if checks {
                 self.validate(&mut out, indent, field.ty, &v, &key);
             }
-            let tail = &field.spec["tail"];
-            if bounded && !tail.is_null() {
+            if bounded && let Some(tail) = field.spec.tail {
                 self.write_tail(&mut out, indent, scope, field.ty, tail, &v);
             } else {
-                self.write_value(&mut out, indent, scope, field.ty, &v, cast(field.spec));
+                self.write_value(&mut out, indent, scope, field.ty, &v, field.spec.cast);
             }
             if field.bit.is_some() {
                 out.push_str("  }\n");
@@ -288,11 +284,11 @@ impl Program<'_> {
     pub(super) fn write_fixed_span<'a>(
         &mut self,
         out: &mut String,
-        fields: impl Iterator<Item = (&'a Value, String)>,
+        fields: impl Iterator<Item = (&'a WireType, String)>,
     ) -> bool {
         let Some(fields) = fields
             .map(|(ty, expr)| {
-                let kind = ty.as_str()?;
+                let kind = ty.as_primitive()?;
                 let (method, width) = match kind {
                     "f32" => ("setFloat32", 4),
                     "f64" => ("setFloat64", 8),
@@ -388,7 +384,7 @@ impl Program<'_> {
         field: &Field<'_>,
         bounded: bool,
     ) -> &'static [&'static str] {
-        if bounded && !field.spec["tail"].is_null() {
+        if bounded && field.spec.tail.is_some() {
             &["r"]
         } else {
             self.read_args(field.ty)
@@ -402,8 +398,7 @@ impl Program<'_> {
         bounded: bool,
         historical: bool,
     ) -> (String, &'static [&'static str]) {
-        let tail = &field.spec["tail"];
-        let read = if bounded && !tail.is_null() {
+        let read = if bounded && let Some(tail) = field.spec.tail {
             self.tail_reader(scope, field.ty, tail, &literal(field.spec))
         } else {
             self.reader(scope, field.ty, historical)
@@ -419,11 +414,10 @@ impl Program<'_> {
         field: &Field<'_>,
         bounded: bool,
     ) {
-        let tail = &field.spec["tail"];
-        let skip = if bounded && !tail.is_null() {
+        let skip = if bounded && let Some(tail) = field.spec.tail {
             self.skip_tail(tail)
         } else {
-            self.skip_statement(scope, field.ty, cast(field.spec))
+            self.skip_statement(scope, field.ty, field.spec.cast)
         };
         if let Some(bit) = field.bit {
             self.use_symbol("hasField");
@@ -444,14 +438,14 @@ impl Program<'_> {
     }
 }
 
-fn emit_record(out: &mut String, fields: &[Value]) {
+fn emit_record(out: &mut String, fields: &[FieldPlan]) {
     if fields.is_empty() {
         out.push_str("  return {};\n");
         return;
     }
     out.push_str("  return {\n");
     for (i, field) in fields.iter().enumerate() {
-        writeln!(out, "    {}: v{i},", data_key(name(field))).unwrap();
+        writeln!(out, "    {}: v{i},", data_key(&field.name)).unwrap();
     }
     out.push_str("  };\n");
 }

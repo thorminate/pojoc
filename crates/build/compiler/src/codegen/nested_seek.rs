@@ -4,7 +4,7 @@ use super::seek::{
 };
 use super::writer::{CodeWriter, VersionBodies, version_pattern};
 use super::{emit_constraint_guard, version_uses_intern, wire_fixed_size};
-use crate::core::types::{ResolvedTypeRef, TypeId, is_intern_infected, is_union_intern_infected};
+use crate::core::types::{CodegenContext, ResolvedTypeRef, TypeId};
 use crate::schema::ir::ir_types::{FieldIR, ResolvedSchema, ResolvedType, latest_by_name};
 use crate::schema::ir::lineage::{FieldLineage, FieldMapping, VersionLineage};
 use std::collections::{HashMap, HashSet};
@@ -62,6 +62,7 @@ fn children<'a>(
 pub(super) fn emit_paths(
     schema: &ResolvedSchema,
     targets: &[&FieldIR],
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) -> bool {
     let latest = latest_by_name(&schema.types.types);
@@ -84,21 +85,22 @@ pub(super) fn emit_paths(
         path: &mut Vec<&'a FieldIR>,
         schema: &ResolvedSchema,
         latest: &NamedTypes<'_>,
+        ctx: &CodegenContext,
         w: &mut CodeWriter,
     ) {
         path.push(node.field);
         if path.len() > 1 {
-            emit_reader(schema, latest, path, &node.reader, w);
+            emit_reader(schema, latest, path, &node.reader, ctx, w);
         }
         for child in &node.children {
-            emit_readers(child, path, schema, latest, w);
+            emit_readers(child, path, schema, latest, ctx, w);
         }
         path.pop();
     }
 
     let mut path = Vec::new();
     for root in &roots {
-        emit_readers(root, &mut path, schema, &latest, w);
+        emit_readers(root, &mut path, schema, &latest, ctx, w);
     }
     w.line("#[doc(hidden)]");
     w.line("#[allow(unused_imports)]");
@@ -145,6 +147,7 @@ fn direct_plan<'a>(
     latest: &NamedTypes<'a>,
     version: &'a VersionLineage,
     path: &[&'a FieldIR],
+    ctx: &CodegenContext,
 ) -> Option<ReadPlan<'a>> {
     let ordered = &version.fields;
     let root_index = ordered
@@ -205,8 +208,8 @@ fn direct_plan<'a>(
     let leaf = hops.last()?;
     let needs_table = leaf.field.ty.any_node(&mut |ty| match ty {
         ResolvedTypeRef::Interned(_) => true,
-        ResolvedTypeRef::Scalar(id) => is_intern_infected(id),
-        ResolvedTypeRef::Union(id) => is_union_intern_infected(id),
+        ResolvedTypeRef::Scalar(id) => ctx.record_uses_intern(id),
+        ResolvedTypeRef::Union(id) => ctx.union_read_uses_intern(id),
         _ => false,
     });
     if needs_table && !version_uses_intern(schema, &version.fields) {
@@ -237,10 +240,11 @@ fn emit_reader(
     latest: &NamedTypes<'_>,
     path: &[&FieldIR],
     reader: &str,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let leaf = path.last().unwrap();
-    let ty = raw_seek_type(leaf);
+    let ty = raw_seek_type(leaf, ctx);
     let ret = if seek_type_alias(leaf).is_some() {
         let alias = format!(
             "__PluckPath{}Value",
@@ -273,8 +277,8 @@ fn emit_reader(
     for version in &schema.lineage.versions {
         let mut body = CodeWriter::default();
         body.indent = w.indent + 1;
-        if let Some(plan) = direct_plan(schema, latest, version, path) {
-            emit_read_plan(schema, version, &plan, leaf, &mut body);
+        if let Some(plan) = direct_plan(schema, latest, version, path, ctx) {
+            emit_read_plan(schema, version, &plan, leaf, ctx, &mut body);
         } else {
             body.line(&format!(
                 "Ok(decode_payload(envelope.version, __buf)?.{projection})"
@@ -300,6 +304,7 @@ fn emit_read_plan(
     version: &VersionLineage,
     plan: &ReadPlan<'_>,
     leaf: &FieldIR,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     w.line("let __start = 0;");
@@ -324,7 +329,7 @@ fn emit_read_plan(
             if bare_intern {
                 emit_bare_interned_read(&hop.field.name, w);
             } else {
-                emit_type_field_read(hop.owner, hop.field, &mut optional_counter, w);
+                emit_type_field_read(hop.owner, hop.field, &mut optional_counter, ctx, w);
             }
             emit_constraint_guard(leaf, &hop.field.name, w);
             w.line(&format!("Ok({})", hop.field.name));

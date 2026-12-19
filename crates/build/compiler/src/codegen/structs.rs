@@ -1,12 +1,10 @@
 use super::writer::CodeWriter;
 use crate::codegen::decode::{get_field_default_expr, lazy_field_helper_name};
 use crate::codegen::encode::emit_write_expr;
-use crate::core::types::{
-    TypeId, emit_serde, is_union_intern_infected, type_info, width_prim_names,
-};
+use crate::core::types::{CodegenContext, TypeId, type_info, width_prim_names};
 use crate::schema::ir::ir_types::*;
 use heck::{ToShoutySnakeCase, ToSnakeCase};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 fn emit_doc(doc: &[String], w: &mut CodeWriter) {
     for line in doc {
@@ -18,7 +16,7 @@ fn emit_doc(doc: &[String], w: &mut CodeWriter) {
     }
 }
 
-pub fn emit_structs(schema: &ResolvedSchema, infected: &HashSet<String>, w: &mut CodeWriter) {
+pub fn emit_structs(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
     let mut latest: HashMap<String, (i128, &ResolvedType)> = HashMap::new();
     for (type_id, resolved) in &schema.types.types {
         let entry = latest.entry(type_id.name.clone()).or_insert((0, resolved));
@@ -37,7 +35,7 @@ pub fn emit_structs(schema: &ResolvedSchema, infected: &HashSet<String>, w: &mut
             &resolved.fields,
             &resolved.const_fields,
             &resolved.doc,
-            infected,
+            ctx,
             schema,
             w,
         );
@@ -50,14 +48,14 @@ pub fn emit_structs(schema: &ResolvedSchema, infected: &HashSet<String>, w: &mut
         &latest_version.fields,
         &latest_version.const_fields,
         &schema.doc,
-        infected,
+        ctx,
         schema,
         w,
     );
     w.blank();
 }
 
-pub fn emit_enums(schema: &ResolvedSchema, w: &mut CodeWriter) {
+pub fn emit_enums(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
     let latest = latest_by_name(&schema.enums.enums);
 
     let mut names: Vec<&String> = latest.keys().collect();
@@ -65,14 +63,14 @@ pub fn emit_enums(schema: &ResolvedSchema, w: &mut CodeWriter) {
 
     for name in names {
         let (_, resolved) = latest[name];
-        emit_enum(name, resolved, w);
+        emit_enum(name, resolved, ctx, w);
         w.blank();
     }
 }
 
-fn emit_enum(name: &str, resolved: &ResolvedEnum, w: &mut CodeWriter) {
+fn emit_enum(name: &str, resolved: &ResolvedEnum, ctx: &CodegenContext, w: &mut CodeWriter) {
     let has_default = !resolved.variants.is_empty();
-    let serde_derive = if emit_serde() {
+    let serde_derive = if ctx.emit_serde {
         ", serde::Serialize, serde::Deserialize"
     } else {
         ""
@@ -123,14 +121,14 @@ fn emit_enum(name: &str, resolved: &ResolvedEnum, w: &mut CodeWriter) {
     w.line("}");
 }
 
-pub fn emit_unions(schema: &ResolvedSchema, infected: &HashSet<String>, w: &mut CodeWriter) {
+pub fn emit_unions(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
     let latest = latest_by_name(&schema.unions.unions);
     let mut names: Vec<&String> = latest.keys().collect();
     names.sort();
 
     for name in names {
         let (version, resolved) = latest[name];
-        emit_union(name, version, resolved, infected, w);
+        emit_union(name, version, resolved, ctx, w);
         w.blank();
     }
 }
@@ -139,14 +137,14 @@ fn emit_union(
     name: &str,
     latest_version: i128,
     resolved: &ResolvedUnion,
-    infected: &HashSet<String>,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
-    let needs_lifetime = infected.contains(name);
+    let needs_lifetime = ctx.borrows_input(name);
     let enum_lt = if needs_lifetime { "<'buf>" } else { "" };
 
     // lifetime-infected unions get a hand-written impl below, see emit_lazy_struct_serde.
-    let serde_derive = if emit_serde() && !needs_lifetime {
+    let serde_derive = if ctx.emit_serde && !needs_lifetime {
         ", serde::Serialize, serde::Deserialize"
     } else {
         ""
@@ -164,7 +162,7 @@ fn emit_union(
         w.line(&format!(
             "{}({}),",
             variant.name,
-            type_info(&variant.payload).rust_type
+            ctx.type_info(&variant.payload).rust_type
         ));
     }
     w.line(&format!(
@@ -214,8 +212,8 @@ fn emit_union(
     w.dedent();
     w.line("}");
 
-    if needs_lifetime && emit_serde() {
-        emit_lazy_union_serde(name, latest_version, resolved, w);
+    if needs_lifetime && ctx.emit_serde {
+        emit_lazy_union_serde(name, latest_version, resolved, ctx, w);
     }
 }
 
@@ -223,10 +221,11 @@ fn emit_lazy_union_serde(
     name: &str,
     latest_version: i128,
     resolved: &ResolvedUnion,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let lower = name.to_snake_case();
-    let interning = is_union_intern_infected(&TypeId {
+    let interning = ctx.union_read_uses_intern(&TypeId {
         name: name.to_string(),
         version: latest_version,
     });
@@ -304,7 +303,7 @@ fn emit_lazy_union_serde(
     w.line("enum HumanReadable<'buf> {");
     w.indent();
     for variant in &resolved.variants {
-        let ty = type_info(&variant.payload).rust_type;
+        let ty = ctx.type_info(&variant.payload).rust_type;
         let borrow = if ty.contains("'buf") {
             "#[serde(borrow)] "
         } else {
@@ -371,7 +370,7 @@ fn emit_lazy_union_serde(
     w.line("}");
 }
 
-pub fn emit_bitsets(schema: &ResolvedSchema, w: &mut CodeWriter) {
+pub fn emit_bitsets(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
     let latest = latest_by_name(&schema.bitsets.bitsets);
 
     let mut names: Vec<&String> = latest.keys().collect();
@@ -379,7 +378,7 @@ pub fn emit_bitsets(schema: &ResolvedSchema, w: &mut CodeWriter) {
 
     for name in names {
         let (_, bs) = latest[name];
-        emit_bitset_struct(name, bs, schema, w);
+        emit_bitset_struct(name, bs, schema, ctx, w);
         w.blank();
     }
 }
@@ -388,11 +387,12 @@ fn emit_bitset_struct(
     name: &str,
     bs: &ResolvedBitset,
     schema: &ResolvedSchema,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let computed_len = bs.byte_width();
 
-    let serde_derive = if emit_serde() {
+    let serde_derive = if ctx.emit_serde {
         ", serde::Serialize, serde::Deserialize"
     } else {
         ""
@@ -592,15 +592,15 @@ fn emit_named_struct(
     fields: &[FieldIR],
     consts: &[ResolvedConst],
     doc: &[String],
-    infected: &HashSet<String>,
+    ctx: &CodegenContext,
     schema: &ResolvedSchema,
     w: &mut CodeWriter,
 ) {
-    let needs_lifetime = infected.contains(name);
+    let needs_lifetime = ctx.borrows_input(name);
     let struct_lt = if needs_lifetime { "<'buf>" } else { "" };
     let impl_lt_param = if needs_lifetime { "<'buf>" } else { "" };
 
-    let serde_derive = if emit_serde() {
+    let serde_derive = if ctx.emit_serde {
         ", serde::Serialize, serde::Deserialize"
     } else {
         ""
@@ -621,10 +621,10 @@ fn emit_named_struct(
     for field in fields {
         // type_info already renders <'buf> on infected types, only lazy needs wrapping
         let ty = if field.lazy {
-            let inner = type_info(&field.ty).rust_type;
+            let inner = ctx.type_info(&field.ty).rust_type;
             format!("LazyView<'buf, {inner}>")
         } else {
-            type_info(&field.ty).rust_type
+            ctx.type_info(&field.ty).rust_type
         };
         emit_doc(&field.doc, w);
         w.line(&format!("pub {}: {ty},", field.name));
@@ -682,8 +682,8 @@ fn emit_named_struct(
         w.line("}");
     }
 
-    if needs_lifetime && emit_serde() {
-        emit_lazy_struct_serde(name, fields, schema, w);
+    if needs_lifetime && ctx.emit_serde {
+        emit_lazy_struct_serde(name, fields, schema, ctx, w);
     }
 }
 
@@ -707,6 +707,7 @@ fn emit_lazy_struct_serde(
     name: &str,
     fields: &[FieldIR],
     schema: &ResolvedSchema,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     w.blank();
@@ -745,7 +746,7 @@ fn emit_lazy_struct_serde(
             // Keep codec errors local until the serialization boundary.
             w.line("let __write = |__buf: &mut Vec<u8>| -> PojocResult<()> {");
             w.indent();
-            emit_write_expr(&f.ty, "__val", Some(schema), true, w);
+            emit_write_expr(&f.ty, "__val", Some(schema), true, ctx, w);
             w.line("Ok(())");
             w.dedent();
             w.line("};");
@@ -797,7 +798,7 @@ fn emit_lazy_struct_serde(
     w.line("struct HumanReadable<'buf> {");
     w.indent();
     for field in fields {
-        let mut ty = type_info(&field.ty).rust_type;
+        let mut ty = ctx.type_info(&field.ty).rust_type;
         if field.lazy {
             ty = format!("LazyView<'buf, {ty}>");
         }

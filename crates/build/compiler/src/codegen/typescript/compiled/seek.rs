@@ -1,9 +1,9 @@
 use super::super::literals::string_literal;
+use super::super::plan::{FieldPlan, TsDefault, WireType};
 use super::super::readers::fixed_scalar;
 use super::access::Access;
 use super::records::{bitmap, members};
-use super::{Op, Program, call, cast, literal, name, tag};
-use serde_json::Value;
+use super::{Op, Program, call, literal};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -27,28 +27,37 @@ struct Position {
 struct Route<'a> {
     prefix: Vec<Position>,
     leaf: Leaf<'a>,
-    target: &'a Value,
+    target: &'a FieldPlan,
     validate_target: bool,
 }
 
 enum Leaf<'a> {
-    Default(&'a Value),
+    Default(&'a TsDefault),
     Read {
         position: Position,
         validate_source: bool,
-        convert_from: Option<&'a Value>,
+        convert_from: Option<&'a WireType>,
     },
 }
 
-fn seek_needs_table(ty: &Value) -> bool {
-    if let Some(scalar) = ty.as_str() {
-        return scalar == "intern";
-    }
-    match tag(ty) {
-        "optional" | "constraint" | "box" | "array" => seek_needs_table(&ty[1]),
-        "bytes" | "bits" | "enum" | "vfloat" | "delta" | "import" => false,
+fn seek_needs_table(ty: &WireType) -> bool {
+    match ty {
+        WireType::Primitive(scalar) => *scalar == "intern",
+        WireType::Optional(inner)
+        | WireType::Constraint { inner, .. }
+        | WireType::Boxed(inner)
+        | WireType::Array { item: inner, .. } => seek_needs_table(inner),
+        WireType::Bytes(_)
+        | WireType::Bits { .. }
+        | WireType::Enum { .. }
+        | WireType::VFloat { .. }
+        | WireType::Delta { .. }
+        | WireType::Import { .. } => false,
         // Leave composite readers that may reach a nested interned field alone.
-        _ => true,
+        WireType::Record { .. }
+        | WireType::Union { .. }
+        | WireType::Map { .. }
+        | WireType::Tuple(_) => true,
     }
 }
 
@@ -110,7 +119,7 @@ export function seek(input: Input, path: string): unknown {
         let mut historical = BTreeMap::<_, Vec<u64>>::new();
         let mut needs_fallback = false;
         for (version, old) in versions {
-            let old_intern = self.root(scope, version)["intern"] == true;
+            let old_intern = self.root(scope, version).intern;
             if old_intern == intern && self.seek_equivalent(old, current) {
                 current_aliases.push(version);
             } else if compact {
@@ -163,16 +172,16 @@ export function seek(input: Input, path: string): unknown {
         let current = self.layouts[current].fields;
         old.len() == current.len()
             && old.iter().zip(current).all(|(old, new)| {
-                old["id"] == new["id"]
-                    && old["name"] == new["name"]
-                    && old["ty"] == new["ty"]
-                    && old["tail"] == new["tail"]
-                    && !cast(old)
-                    && !cast(new)
+                old.id == new.id
+                    && old.name == new.name
+                    && old.ty == new.ty
+                    && old.tail == new.tail
+                    && !old.cast
+                    && !new.cast
             })
     }
 
-    fn seek_paths(&self, root: usize) -> Vec<(String, Vec<&'a Value>)> {
+    fn seek_paths(&self, root: usize) -> Vec<(String, Vec<&'a FieldPlan>)> {
         let mut paths = Vec::new();
         self.collect_seek_paths(root, &mut BTreeSet::new(), &mut Vec::new(), &mut paths);
         paths
@@ -182,27 +191,28 @@ export function seek(input: Input, path: string): unknown {
         &self,
         layout: usize,
         visiting: &mut BTreeSet<usize>,
-        path: &mut Vec<&'a Value>,
-        paths: &mut Vec<(String, Vec<&'a Value>)>,
+        path: &mut Vec<&'a FieldPlan>,
+        paths: &mut Vec<(String, Vec<&'a FieldPlan>)>,
     ) {
         if !visiting.insert(layout) {
             return;
         }
         for field in self.layouts[layout].fields {
-            if field["seek"] != true {
+            if !field.seek {
                 continue;
             }
             path.push(field);
             paths.push((
                 path.iter()
-                    .map(|field| name(field))
+                    .map(|field| field.name.as_str())
                     .collect::<Vec<_>>()
                     .join("."),
                 path.clone(),
             ));
-            let ty = &field["ty"];
-            if tag(ty) == "record" && field["lazy"] != true {
-                let child = self.record(self.layouts[layout].scope, ty, false);
+            if let WireType::Record { current, .. } = &field.ty
+                && !field.lazy
+            {
+                let child = self.record_id(self.layouts[layout].scope, current);
                 self.collect_seek_paths(child, visiting, path, paths);
             }
             path.pop();
@@ -210,7 +220,7 @@ export function seek(input: Input, path: string): unknown {
         visiting.remove(&layout);
     }
 
-    fn seek_route(&self, old: usize, current: usize, path: &[&'a Value]) -> Option<Route<'a>> {
+    fn seek_route(&self, old: usize, current: usize, path: &[&'a FieldPlan]) -> Option<Route<'a>> {
         let scope = self.layouts[old].scope;
         let mut wire = old;
         let mut projection = Some(old);
@@ -218,16 +228,16 @@ export function seek(input: Input, path: string): unknown {
         let mut prefix = Vec::new();
         for (depth, &target) in path.iter().enumerate() {
             let last = depth + 1 == path.len();
-            let target_ty = &target["ty"];
+            let target_ty = &target.ty;
             let validate_target = depth == 0 && self.layouts[current].root;
             let logical = if let Some(layout) = projection {
                 let source = self.layouts[layout]
                     .fields
                     .iter()
-                    .find(|f| f["id"] == target["id"]);
+                    .find(|f| f.id == target.id);
                 let supplied = match source {
-                    None => Some(&target["default"]),
-                    Some(field) if cast(field) && target["lazy"] == true => Some(&Value::Null),
+                    None => Some(&target.default),
+                    Some(field) if field.cast && target.lazy => Some(&TsDefault::Null),
                     _ => None,
                 };
                 if let Some(supplied) = supplied {
@@ -244,12 +254,10 @@ export function seek(input: Input, path: string): unknown {
             };
             let fields = self.layouts[wire].fields;
             let logical = logical.unwrap_or(target);
-            let index = fields
-                .iter()
-                .position(|field| field["id"] == logical["id"])?;
+            let index = fields.iter().position(|field| field.id == logical.id)?;
             let source = &fields[index];
-            let source_ty = &source["ty"];
-            let convert_from = (cast(source) || source_ty != target_ty).then_some(source_ty);
+            let source_ty = &source.ty;
+            let convert_from = (source.cast || source_ty != target_ty).then_some(source_ty);
             let position = Position {
                 layout: wire,
                 index,
@@ -266,12 +274,19 @@ export function seek(input: Input, path: string): unknown {
                     validate_target,
                 });
             }
-            if tag(source_ty) != "record" || source["lazy"] == true {
+            let WireType::Record {
+                wire: wire_key,
+                current: current_key,
+            } = source_ty
+            else {
+                return None;
+            };
+            if source.lazy {
                 return None;
             }
             prefix.push(position);
-            wire = self.record(scope, source_ty, true);
-            checks = source_ty[1] == source_ty[2];
+            wire = self.record_id(scope, wire_key);
+            checks = wire_key == current_key;
             projection = Some(wire);
         }
         None
@@ -288,7 +303,7 @@ export function seek(input: Input, path: string): unknown {
         let needs_table = match route.leaf {
             Leaf::Default(_) => false,
             Leaf::Read { position, .. } => {
-                seek_needs_table(&self.layouts[position.layout].fields[position.index]["ty"])
+                seek_needs_table(&self.layouts[position.layout].fields[position.index].ty)
             }
         };
         if intern {
@@ -304,7 +319,7 @@ export function seek(input: Input, path: string): unknown {
             let advance = self.emit_seek_position(position);
             writeln!(body, "  {advance}(r);").unwrap();
         }
-        let target_ty = &route.target["ty"];
+        let target_ty = &route.target.ty;
         let value = match route.leaf {
             Leaf::Default(supplied) => {
                 let default = self.default_expr(scope, target_ty, supplied);
@@ -332,8 +347,8 @@ export function seek(input: Input, path: string): unknown {
                 } else {
                     let bounded = self.layouts[position.layout].root;
                     let (reader, mut args) = if current
-                        && field.ty.as_str() == Some("string")
-                        && (!bounded || field.spec["tail"].is_null())
+                        && field.ty.is_primitive("string")
+                        && (!bounded || field.spec.tail.is_none())
                     {
                         (
                             self.use_symbol("readSeekString").to_owned(),
@@ -341,14 +356,14 @@ export function seek(input: Input, path: string): unknown {
                         )
                     } else if self.profile == Some("bun")
                         && intern
-                        && field.ty.as_str() == Some("intern")
+                        && field.ty.is_primitive("intern")
                     {
                         (
                             self.use_symbol("readSeekInternBun").to_owned(),
                             self.read_args(field.ty),
                         )
                     } else {
-                        self.member_reader(scope, field, bounded, cast(field.spec))
+                        self.member_reader(scope, field, bounded, field.spec.cast)
                     };
                     if args.len() == 2 && !(intern && needs_table) {
                         self.use_symbol("emptyTable");

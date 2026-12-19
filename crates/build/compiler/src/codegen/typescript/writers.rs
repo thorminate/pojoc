@@ -1,8 +1,9 @@
 use super::literals::{PRINT_WIDTH, string_literal};
+use super::plan::{FieldPlan, RootPlan, WireType};
 use super::readers::record_array;
 use crate::core::types::primitive_info;
-use serde_json::Value;
-use std::collections::BTreeSet;
+use crate::schema::ir::layout::Tail;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 pub(super) fn wire_version(version: u64) -> String {
@@ -15,12 +16,12 @@ pub(super) fn wire_version(version: u64) -> String {
 
 pub(super) enum CompiledWriter<'a> {
     Varints {
-        fields: &'a [Value],
+        fields: &'a [FieldPlan],
         write: &'static str,
     },
     Rows {
         name: &'a str,
-        fields: &'a [Value],
+        fields: &'a [FieldPlan],
         folded: bool,
         bun: bool,
     },
@@ -42,26 +43,27 @@ pub(super) fn profile_scalar_writer(bun: bool, writer: &'static str) -> &'static
     }
 }
 
-fn scalar_kind(field: &Value) -> Option<&str> {
-    let ty = &field["ty"];
-    let ty = if optional(field) { &ty[1] } else { ty };
-    ty.as_str()
+fn scalar_kind(field: &FieldPlan) -> Option<&'static str> {
+    match &field.ty {
+        WireType::Optional(inner) => inner.as_primitive(),
+        ty => ty.as_primitive(),
+    }
 }
 
-fn scalar_fields(fields: &[Value]) -> bool {
+fn scalar_fields(fields: &[FieldPlan]) -> bool {
     fields
         .iter()
-        .all(|field| field["cast"] == false && scalar_kind(field).and_then(scalar_writer).is_some())
+        .all(|field| !field.cast && scalar_kind(field).and_then(scalar_writer).is_some())
 }
 
 impl<'a> CompiledWriter<'a> {
     pub(super) fn new(
-        root: &'a Value,
-        records: &'a Value,
+        root: &'a RootPlan,
+        records: &'a BTreeMap<String, Vec<FieldPlan>>,
         version: u64,
         profile: &str,
     ) -> Option<Self> {
-        let fields = root["fields"].as_array()?.as_slice();
+        let fields = root.fields.as_slice();
         if fields.is_empty() {
             return None;
         }
@@ -69,7 +71,7 @@ impl<'a> CompiledWriter<'a> {
             && fields.len() <= 51
             && fields
                 .iter()
-                .all(|f| f["ty"] == "varint32" && f["cast"] == false)
+                .all(|f| !f.cast && f.ty.is_primitive("varint32"))
         {
             let write = if profile == "node" {
                 "writeVarint32Unrolled"
@@ -79,8 +81,8 @@ impl<'a> CompiledWriter<'a> {
             return Some(Self::Varints { fields, write });
         }
         let (name, record) = record_array(fields)?;
-        let folded = fields[0]["tail"][0] == "fixedItems";
-        let fields = records[record].as_array()?.as_slice();
+        let folded = matches!(fields[0].tail, Some(Tail::FixedItems(_)));
+        let fields = records.get(record)?.as_slice();
         scalar_fields(fields).then_some(Self::Rows {
             name,
             fields,
@@ -113,7 +115,7 @@ impl<'a> CompiledWriter<'a> {
         if matches!(self, Self::Rows { folded: false, .. }) {
             imports.insert("writeLength");
         }
-        if fields.iter().any(optional) {
+        if fields.iter().any(|field| field.ty.is_optional()) {
             imports.insert("takeWrite");
         }
         imports.extend(fields.iter().map(|field| {
@@ -161,12 +163,12 @@ impl<'a> CompiledWriter<'a> {
     }
 }
 
-fn emit_varints(out: &mut String, fields: &[Value], version: u64, write: &str) {
+fn emit_varints(out: &mut String, fields: &[FieldPlan], version: u64, write: &str) {
     out.push_str(
         "export function encode(value: __Current): Uint8Array<ArrayBuffer> {\n  const fields = object(value);\n",
     );
     for (i, field) in fields.iter().enumerate() {
-        let name = string_literal(field["name"].as_str().unwrap());
+        let name = string_literal(&field.name);
         writeln!(out, "  const v{i} = checkedVarint32(fields[{name}]);").unwrap();
     }
     let binding = if fields.len() == 1 { "const" } else { "let" };
@@ -200,15 +202,11 @@ fn emit_writer_signature(out: &mut String, name: &str) {
     ).unwrap();
 }
 
-fn optional(field: &Value) -> bool {
-    field["ty"].get(0).and_then(Value::as_str) == Some("optional")
-}
-
-fn emit_scalars(out: &mut String, name: &str, fields: &[Value], bun: bool) {
+fn emit_scalars(out: &mut String, name: &str, fields: &[FieldPlan], bun: bool) {
     emit_writer_signature(out, name);
     let header = fields
         .iter()
-        .filter(|field| optional(field))
+        .filter(|field| field.ty.is_optional())
         .count()
         .div_ceil(8);
     if header > 0 {
@@ -216,8 +214,8 @@ fn emit_scalars(out: &mut String, name: &str, fields: &[Value], bun: bool) {
     }
     let mut bit = 0;
     for (i, field) in fields.iter().enumerate() {
-        let name = string_literal(field["name"].as_str().unwrap());
-        let is_optional = optional(field);
+        let name = string_literal(&field.name);
+        let is_optional = field.ty.is_optional();
         let kind = scalar_kind(field).unwrap();
         let write = profile_scalar_writer(bun, scalar_writer(kind).unwrap());
         let table = if kind == "intern" { ", table" } else { "" };

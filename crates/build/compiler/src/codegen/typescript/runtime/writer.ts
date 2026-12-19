@@ -13,7 +13,6 @@ type WriteCursor = {
   data: Uint8Array<ArrayBuffer>;
   pos: number;
   view: DataView | undefined;
-  readonly fillPresenceInPlace: boolean;
 };
 
 // The map contains all entries in first-occurrence order once promoted.
@@ -24,15 +23,11 @@ type WriteInterner = {
 };
 
 // Bytes past pos remain zero until an append uses them, including bitmap slots.
-function beginWrite(
-  fillPresenceInPlace: boolean,
-  initialCapacity = 128,
-): WriteCursor {
+function beginWrite(initialCapacity = 128): WriteCursor {
   return {
     data: new Uint8Array(initialCapacity),
     pos: 0,
     view: undefined,
-    fillPresenceInPlace,
   };
 }
 
@@ -225,31 +220,10 @@ function encodeTailString(value: unknown): Uint8Array<ArrayBuffer> {
   return bytes;
 }
 
-function finishWrite(w: WriteCursor): Uint8Array {
-  return w.data.subarray(0, w.pos);
-}
-
-function finishEnvelope(
-  writer: WriteCursor,
-  length: number,
-): Uint8Array<ArrayBuffer> {
-  const bytes = writer.pos - length - 5;
-  if (bytes > 0xffff_ffff) invalid("Pojoc payload exceeds its envelope");
-  // Place the header next to the payload inside the reserved space.
-  const start = 5 - varint32Size(bytes);
-  const data = writer.data;
-  if (start !== 0) {
-    if (length === 1) data[start] = data[0]!;
-    else data.copyWithin(start, 0, length);
-  }
-  writeVarint32(data, start + length, bytes);
-  return data.subarray(start, writer.pos);
-}
-
 function prependInternTable(
   w: WriteCursor,
   bodyStart: number,
-  table: Map<string, number> | WriteInterner,
+  table: WriteInterner,
 ): void {
   const bodyEnd = w.pos;
   writeInternTable(w, table);
@@ -269,11 +243,9 @@ function prependInternTable(
   data.set(prefix, bodyStart);
 }
 
-function writeInternTable(
-  w: WriteCursor,
-  table: Map<string, number> | WriteInterner,
-): void {
-  if (!(table instanceof Map) && !table.entries) {
+function writeInternTable(w: WriteCursor, table: WriteInterner): void {
+  const entries = table.entries;
+  if (!entries) {
     const { first, second } = table;
     if (first === undefined) {
       writeByte(w, 0);
@@ -284,7 +256,6 @@ function writeInternTable(
     }
     return;
   }
-  const entries = table instanceof Map ? table : table.entries!;
   writeLength(w, entries.size);
   for (const text of entries.keys()) writeString(w, text);
 }
@@ -307,7 +278,5 @@ export {
   writeUtf8,
   writeTailString,
   encodeTailString,
-  finishWrite,
-  finishEnvelope,
   prependInternTable,
 };

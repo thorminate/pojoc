@@ -1,9 +1,9 @@
+use super::plan::{FieldPlan, WireType};
 use crate::core::types::{WireSize, primitive_info};
-use serde_json::Value;
 use std::fmt::Write;
 
-pub(super) fn fixed_scalar(ty: &Value) -> Option<(&'static str, usize)> {
-    let info = primitive_info(ty.as_str()?)?;
+pub(super) fn fixed_scalar(ty: &WireType) -> Option<(&'static str, usize)> {
+    let info = primitive_info(ty.as_primitive()?)?;
     let WireSize::Fixed(width) = info.wire_size else {
         return None;
     };
@@ -12,7 +12,7 @@ pub(super) fn fixed_scalar(ty: &Value) -> Option<(&'static str, usize)> {
 
 pub(super) fn emit_fixed_read(
     out: &mut String,
-    ty: &Value,
+    ty: &WireType,
     index: usize,
     start: usize,
     offset: usize,
@@ -28,7 +28,7 @@ pub(super) fn emit_fixed_read(
     // The generated reader calls takeBytes for the entire fixed-width run.
     let byte = |index| format!("r.data[{}]!", position(offset + index));
     let first = byte(0);
-    match ty.as_str().unwrap() {
+    match ty.as_primitive().unwrap() {
         "u8" => writeln!(out, "  const v{index} = {first};").unwrap(),
         "i8" => writeln!(out, "  const v{index} = ({first} << 24) >> 24;").unwrap(),
         "bool" => writeln!(out, "  const v{index} = {first} !== 0;").unwrap(),
@@ -42,7 +42,7 @@ pub(super) fn emit_fixed_read(
         // Keep each byte in a 32-bit word on its own line.
         "i32" | "u32" => {
             writeln!(out, "  const v{index} =").unwrap();
-            let unsigned = ty.as_str() == Some("u32");
+            let unsigned = ty.is_primitive("u32");
             if unsigned {
                 writeln!(out, "    ({first} |").unwrap();
                 for i in 1..width - 1 {
@@ -66,18 +66,19 @@ pub(super) fn emit_fixed_read(
     }
 }
 
-pub(super) fn record_array(fields: &[Value]) -> Option<(&str, &str)> {
+pub(super) fn record_array(fields: &[FieldPlan]) -> Option<(&str, &str)> {
     let [field] = fields else { return None };
-    let [kind, inner, count] = field["ty"].as_array()?.as_slice() else {
-        return None;
-    };
-    if kind != "array"
-        || !count.is_null()
-        || field["cast"] != false
-        || inner.get(0)? != "record"
-        || inner.get(1)? != inner.get(2)?
-    {
+    if field.cast {
         return None;
     }
-    Some((field["name"].as_str()?, inner.get(2)?.as_str()?))
+    let WireType::Array { item, count: None } = &field.ty else {
+        return None;
+    };
+    let WireType::Record { wire, current } = item.as_ref() else {
+        return None;
+    };
+    if wire != current {
+        return None;
+    }
+    Some((&field.name, current))
 }

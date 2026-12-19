@@ -95,7 +95,7 @@ function encodeCompiledPayload(
   write: (w: WriteCursor, value: Obj, table: WriteTable) => void,
   initialCapacity = 128,
 ): Uint8Array<ArrayBuffer> {
-  const w = beginWrite(true, initialCapacity);
+  const w = beginWrite(initialCapacity);
   let length: number;
   if (typeof version === "number") {
     // The fresh cursor has room for the one-byte version and the u32 length.
@@ -120,7 +120,7 @@ function encodeBoundedPayload(
   write: (w: WriteCursor, value: Obj, table: WriteTable) => void,
   initialCapacity = 128,
 ): Uint8Array<ArrayBuffer> {
-  const w = beginWrite(true, initialCapacity);
+  const w = beginWrite(initialCapacity);
   writePayloadWithTable(w, value, intern, write);
   if (w.pos > 0xffff_ffff) invalid("Pojoc payload exceeds its envelope");
   return w.data.subarray(0, w.pos);
@@ -138,7 +138,6 @@ function encodeFixedPayload(
     data: bytes,
     pos: header.length,
     view: undefined,
-    fillPresenceInPlace: true,
   };
   write(w, object(value), undefined);
   if (w.pos !== frameSize) invalid("Unexpected Pojoc fixed payload length");
@@ -450,8 +449,11 @@ function adaptArray(
   count: number | null,
   make: () => unknown,
 ): unknown[] {
-  const items =
-    value instanceof Map ? Array.from(value.values()) : sequence(value);
+  if (value instanceof Map) {
+    const length = count ?? value.size;
+    return arrayDefault(length, (i) => (value.has(i) ? value.get(i) : make()));
+  }
+  const items = sequence(value);
   return arrayDefault(count ?? items.length, (i) =>
     i < items.length ? items[i] : make(),
   );

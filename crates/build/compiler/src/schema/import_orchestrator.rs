@@ -30,14 +30,12 @@ impl ImportOrchestrator {
         self.cache.keys().map(PathBuf::as_path)
     }
 
-    #[allow(clippy::result_large_err)]
     pub fn resolve_root(&mut self, path: &Path) -> Result<Arc<ResolvedSchema>, AnalysisError> {
         let origin = path.to_path_buf();
         let canonical = self.canonicalize(path, &origin, Span::new(0, 0), 0, true)?;
         self.resolve_canonical(canonical, &origin, Span::new(0, 0), 0, true)
     }
 
-    #[allow(clippy::result_large_err)]
     pub fn resolve_imports_for(
         &mut self,
         ast: &SchemaAst,
@@ -65,7 +63,6 @@ impl ImportOrchestrator {
         Ok(imports)
     }
 
-    #[allow(clippy::result_large_err)]
     fn resolve_import(
         &mut self,
         importer: &Path,
@@ -77,7 +74,6 @@ impl ImportOrchestrator {
         self.resolve_canonical(canonical, importer, decl.span, decl.line, false)
     }
 
-    #[allow(clippy::result_large_err)]
     fn canonicalize(
         &self,
         path: &Path,
@@ -95,7 +91,6 @@ impl ImportOrchestrator {
         })
     }
 
-    #[allow(clippy::result_large_err)]
     fn resolve_canonical(
         &mut self,
         canonical: PathBuf,
@@ -160,7 +155,6 @@ impl ImportOrchestrator {
         Ok(resolved)
     }
 
-    #[allow(clippy::result_large_err)]
     fn load_and_analyze(
         &mut self,
         canonical: &Path,

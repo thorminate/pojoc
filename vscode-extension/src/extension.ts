@@ -11,13 +11,17 @@ import {
 let client: LanguageClient;
 
 function getBinaryPath(context: vscode.ExtensionContext): string {
+  const config = vscode.workspace.getConfiguration("pojoc");
+  const configured = config.get<string>("serverPath", "").trim();
+  if (configured && configured !== "pojoc-lsp") {
+    return configured;
+  }
   const ext = process.platform === "win32" ? ".exe" : "";
   const bundled = path.join(context.extensionPath, "bin", `pojoc-lsp${ext}`);
   if (fs.existsSync(bundled)) {
     return bundled;
   }
-  const config = vscode.workspace.getConfiguration("pojoc");
-  return config.get<string>("serverPath", "pojoc-lsp");
+  return configured || "pojoc-lsp";
 }
 
 export function activate(context: vscode.ExtensionContext) {

@@ -175,6 +175,7 @@ impl Parser {
         self.expect(Token::LBrace, "'{'")?;
 
         let mut imports = Vec::new();
+        let mut seen_aliases = HashSet::new();
         while matches!(self.peek(), Token::Keyword(Keyword::Import)) {
             let (imp_span, imp_line) = self.here();
             self.advance();
@@ -187,7 +188,15 @@ impl Parser {
             };
 
             self.expect_keyword(Keyword::As)?;
+            let (alias_span, alias_line) = self.here();
             let alias = self.expect_ident()?;
+            if !seen_aliases.insert(alias.clone()) {
+                return Err(self.err_invalid_at(
+                    format!("duplicate import alias `{alias}`"),
+                    alias_span,
+                    alias_line,
+                ));
+            }
 
             let span = imp_span.join(self.last_consumed_span());
             imports.push(ImportDeclAst {
@@ -198,7 +207,7 @@ impl Parser {
             });
         }
 
-        let mut versions = Vec::new();
+        let mut versions: Vec<VersionAst> = Vec::new();
         let mut seen_versions = HashSet::new();
 
         while !matches!(self.peek(), Token::RBrace | Token::Eof) {
@@ -206,10 +215,26 @@ impl Parser {
             if !seen_versions.insert(version_ast.version) {
                 return Err(self.err_invalid(format!("duplicate version: {}", version_ast.version)));
             }
+            if let Some(prev) = versions.last()
+                && version_ast.version <= prev.version
+            {
+                return Err(self.err_invalid_at(
+                    format!(
+                        "version {} must be greater than previous version {}",
+                        version_ast.version, prev.version
+                    ),
+                    version_ast.span,
+                    version_ast.line,
+                ));
+            }
             versions.push(version_ast);
         }
 
         self.expect(Token::RBrace, "'}'")?;
+        if !matches!(self.peek(), Token::Eof) {
+            let (got, span, line) = self.advance_spanned();
+            return Err(self.err_unexpected_at(got, "end of file", span, line));
+        }
         let span = start_span.join(self.last_consumed_span());
         Ok(SchemaAst {
             name,
@@ -1043,7 +1068,16 @@ impl Parser {
 
                 let fixed_len = if matches!(self.peek(), Token::Comma) {
                     self.advance();
-                    Some(self.expect_number()? as usize)
+                    let (n_span, n_line) = self.here();
+                    let raw = self.expect_number()?;
+                    let n = usize::try_from(raw).map_err(|_| {
+                        self.err_invalid_at(
+                            format!("fixed size `{raw}` is out of range"),
+                            n_span,
+                            n_line,
+                        )
+                    })?;
+                    Some(n)
                 } else {
                     None
                 };
@@ -1063,7 +1097,15 @@ impl Parser {
                     }
                 };
             } else {
-                let n = self.expect_number()? as usize;
+                let (n_span, n_line) = self.here();
+                let raw = self.expect_number()?;
+                let n = usize::try_from(raw).map_err(|_| {
+                    self.err_invalid_at(
+                        format!("fixed size `{raw}` is out of range"),
+                        n_span,
+                        n_line,
+                    )
+                })?;
 
                 if matches!(self.peek(), Token::Comma) {
                     return Err(

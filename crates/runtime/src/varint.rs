@@ -108,7 +108,7 @@ pub fn skip_varint32(buf: &[u8], pos: &mut usize) -> PojocResult<()> {
 }
 
 #[inline]
-pub fn varint_size(n: usize) -> usize {
+pub fn varint64_size(n: u64) -> usize {
     match n {
         0..=0x7F => 1,
         0x80..=0x3FFF => 2,
@@ -121,4 +121,9 @@ pub fn varint_size(n: usize) -> usize {
         0x100000000000000..=0x7FFFFFFFFFFFFFFF => 9,
         _ => 10,
     }
+}
+
+#[inline]
+pub fn varint_size(n: usize) -> usize {
+    varint64_size(n as u64)
 }

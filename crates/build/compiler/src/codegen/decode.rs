@@ -12,32 +12,25 @@ use std::collections::{HashMap, HashSet};
 
 pub fn emit_decode_functions(
     schema: &ResolvedSchema,
-    infected: &HashSet<String>,
+    ctx: &CodegenContext,
     imported: bool,
     w: &mut CodeWriter,
 ) -> Vec<Vec<i128>> {
-    emit_type_readers(schema, w);
-    emit_type_lazy_helpers(schema, w);
+    emit_type_readers(schema, ctx, w);
+    emit_type_lazy_helpers(schema, ctx, w);
     emit_type_skippers(schema, w);
     emit_bitset_readers(schema, w);
-    emit_union_readers(schema, infected, w);
+    emit_union_readers(schema, ctx, w);
     emit_union_skippers(schema, w);
-    emit_lazy_helpers(schema, w);
+    emit_lazy_helpers(schema, ctx, w);
     for version in &schema.lineage.versions {
         emit_skip_vn_fn(schema, version, "", version.tail, w);
         if imported {
             emit_skip_vn_fn(schema, version, "inline_", None, w);
             let mut body = CodeWriter::default();
             body.indent = w.indent + 1;
-            emit_decode_body(schema, version, None, &mut body);
-            emit_decode_fn(
-                schema,
-                version.version,
-                "inline_",
-                infected,
-                &body.finish(),
-                w,
-            );
+            emit_decode_body(schema, version, None, ctx, &mut body);
+            emit_decode_fn(schema, version.version, "inline_", ctx, &body.finish(), w);
         }
     }
 
@@ -47,13 +40,13 @@ pub fn emit_decode_functions(
     for version in &schema.lineage.versions {
         let mut body = CodeWriter::default();
         body.indent = w.indent + 1;
-        emit_decode_body(schema, version, version.tail, &mut body);
+        emit_decode_body(schema, version, version.tail, ctx, &mut body);
         decoders.insert(version.version, body);
     }
     let mut dispatch = Vec::new();
     for (body, versions) in decoders.into_groups() {
         let first = versions[0];
-        emit_decode_fn(schema, first, "", infected, &body, w);
+        emit_decode_fn(schema, first, "", ctx, &body, w);
         for v in &versions[1..] {
             w.line("#[allow(unused_imports)]");
             w.line(&format!("pub use self::decode_v{first} as decode_v{v};"));
@@ -64,15 +57,15 @@ pub fn emit_decode_functions(
     dispatch
 }
 
-fn emit_type_readers(schema: &ResolvedSchema, w: &mut CodeWriter) {
+fn emit_type_readers(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
     let latest = latest_by_name(&schema.types.types);
     let mut records: Vec<_> = schema.types.types.iter().collect();
     records.sort_by_key(|(id, _)| (&id.name, id.version));
     for (id, resolved) in records {
         let (_, target) = latest[&id.name];
-        emit_type_reader(schema, id, resolved, target, None, w);
+        emit_type_reader(schema, id, resolved, target, None, ctx, w);
         if let Some(bounded) = &resolved.bounded {
-            emit_type_reader(schema, id, resolved, target, Some(bounded), w);
+            emit_type_reader(schema, id, resolved, target, Some(bounded), ctx, w);
         }
     }
 }
@@ -83,6 +76,7 @@ fn emit_type_reader(
     resolved: &ResolvedType,
     target: &ResolvedType,
     bounded: Option<&BoundedRecordLayout>,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let name = &id.name;
@@ -90,12 +84,12 @@ fn emit_type_reader(
     let tail = bounded.map(|layout| layout.tail);
     let fields = bounded.map_or(resolved.fields.as_slice(), |layout| &layout.fields);
     let fn_name = format!("read_{}{suffix}", record_codec_name(id));
-    let (lt, buf_ty) = if is_infected(name) {
+    let (lt, buf_ty) = if ctx.borrows_input(name) {
         ("<'buf>", "&'buf [u8]")
     } else {
         ("", "&[u8]")
     };
-    let interning = is_intern_infected(id);
+    let interning = ctx.record_uses_intern(id);
     let extra_param = if interning {
         if lt.is_empty() {
             ", __table: &[&str]"
@@ -114,7 +108,7 @@ fn emit_type_reader(
     if !std::ptr::eq(resolved, target) {
         w.line("Ok({");
         w.indent();
-        emit_struct_cast_body(schema, name, fields, target, tail, w);
+        emit_struct_cast_body(schema, name, fields, target, tail, ctx, w);
         w.dedent();
         w.line("})");
         w.dedent();
@@ -132,7 +126,7 @@ fn emit_type_reader(
     let mut optional_counter = 0;
     for (index, field) in fields.iter().enumerate() {
         if let Some(tail) = tail.filter(|_| index + 1 == fields.len()) {
-            let expr = tail::read(&field.ty, tail, &field.name);
+            let expr = tail::read(&field.ty, tail, &field.name, ctx);
             if matches!(field.ty, ResolvedTypeRef::Optional(_)) {
                 w.line(&format!(
                         "let {} = if (__header[{}] & (1 << {})) != 0 {{ Some({expr}) }} else {{ None }};",
@@ -142,7 +136,7 @@ fn emit_type_reader(
                 w.line(&format!("let {} = {expr};", field.name));
             }
         } else {
-            emit_type_field_read(name, field, &mut optional_counter, w);
+            emit_type_field_read(name, field, &mut optional_counter, ctx, w);
         }
     }
 
@@ -166,6 +160,7 @@ pub(crate) fn emit_type_field_read(
     name: &str,
     field: &FieldIR,
     optional_counter: &mut usize,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     match &field.ty {
@@ -193,7 +188,7 @@ pub(crate) fn emit_type_field_read(
                      }} else {{ LazyView::Owned({default_expr}) }};"
                 ));
             } else {
-                let inner_expr = emit_read_expr(inner);
+                let inner_expr = emit_read_expr(inner, ctx);
                 w.line(&format!(
                     "let {} = if (__header[{byte_idx}] & (1 << {bit_idx})) != 0 {{ Some({inner_expr}) }} else {{ None }};",
                     field.name
@@ -212,7 +207,7 @@ pub(crate) fn emit_type_field_read(
             ));
         }
         _ => {
-            let expr = emit_read_expr(&field.ty);
+            let expr = emit_read_expr(&field.ty, ctx);
             w.line(&format!("let {} = {expr};", field.name));
         }
     }
@@ -278,7 +273,7 @@ fn latest_variant_name(latest: &ResolvedUnion, discriminant: u64) -> &str {
         .expect("a discriminant known to an earlier version must still exist in the latest one")
 }
 
-fn emit_union_readers(schema: &ResolvedSchema, infected: &HashSet<String>, w: &mut CodeWriter) {
+fn emit_union_readers(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
     let latest_by_name = latest_by_name(&schema.unions.unions);
 
     let mut entries: Vec<(&TypeId, &ResolvedUnion)> = schema.unions.unions.iter().collect();
@@ -289,13 +284,13 @@ fn emit_union_readers(schema: &ResolvedSchema, infected: &HashSet<String>, w: &m
         let name = &id.name;
         let (_, latest) = latest_by_name[name];
 
-        let needs_lifetime = infected.contains(name.as_str());
+        let needs_lifetime = ctx.borrows_input(name);
         let (lt, buf_ty) = if needs_lifetime {
             ("<'buf>", "&'buf [u8]")
         } else {
             ("", "&[u8]")
         };
-        let interning = is_union_intern_infected(id);
+        let interning = ctx.union_read_uses_intern(id);
         let extra_param = if interning {
             ", __table: &[&'buf str]"
         } else {
@@ -323,7 +318,7 @@ fn emit_union_readers(schema: &ResolvedSchema, infected: &HashSet<String>, w: &m
         for variant in &resolved.variants {
             let read_expr =
                 if is_string(crate::schema::ir::layout::tail_value_type(&variant.payload)) {
-                    tail::read(&variant.payload, Tail::String, &variant.name)
+                    tail::read(&variant.payload, Tail::String, &variant.name, ctx)
                 } else if let ResolvedTypeRef::Scalar(record) = &variant.payload
                     && schema
                         .types
@@ -331,7 +326,7 @@ fn emit_union_readers(schema: &ResolvedSchema, infected: &HashSet<String>, w: &m
                         .get(record)
                         .is_some_and(|r| r.bounded.is_some())
                 {
-                    let extra = if is_intern_infected(record) {
+                    let extra = if ctx.record_uses_intern(record) {
                         ", __table"
                     } else {
                         ""
@@ -341,7 +336,7 @@ fn emit_union_readers(schema: &ResolvedSchema, infected: &HashSet<String>, w: &m
                         record_codec_name(record)
                     )
                 } else {
-                    emit_read_expr(&variant.payload)
+                    emit_read_expr(&variant.payload, ctx)
                 };
             let current_name = latest_variant_name(latest, variant.discriminant);
             w.line(&format!(
@@ -498,12 +493,12 @@ fn emit_decode_fn(
     schema: &ResolvedSchema,
     v: i128,
     prefix: &str,
-    infected: &HashSet<String>,
+    ctx: &CodegenContext,
     body: &str,
     w: &mut CodeWriter,
 ) {
     let name = &schema.name_hint;
-    let needs_lifetime = infected.contains(name.as_str());
+    let needs_lifetime = ctx.borrows_input(name);
     let lifetime = if needs_lifetime { "<'buf>" } else { "" };
     let buf_ty = if needs_lifetime {
         "&'buf [u8]"
@@ -521,6 +516,7 @@ fn emit_decode_body(
     schema: &ResolvedSchema,
     vl: &VersionLineage,
     tail: Option<Tail>,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let name = &schema.name_hint;
@@ -555,14 +551,14 @@ fn emit_decode_body(
         w.line("// SAFETY: the check above validated __pos..__fixed_end; every read below stays within it.");
     }
     for fl in blast {
-        emit_fixed_field_read(schema, fl, w);
+        emit_fixed_field_read(schema, fl, ctx, w);
     }
 
     let mut optional_counter = 0;
     for fl in rest {
         if let Some(tail) = tail.filter(|_| Some(fl.field_id) == ordered.last().map(|f| f.field_id))
         {
-            emit_tail_field_read(schema, fl, tail, &mut optional_counter, w);
+            emit_tail_field_read(schema, fl, tail, &mut optional_counter, ctx, w);
             continue;
         }
         if let ResolvedTypeRef::Optional(inner) = &fl.source_ty {
@@ -574,9 +570,9 @@ fn emit_decode_body(
                 "let __present = (__header[{byte_idx}] & (1 << {bit_idx})) != 0;"
             ));
 
-            emit_field_mapping_arm(schema, fl, inner, "__present", w);
+            emit_field_mapping_arm(schema, fl, inner, "__present", ctx, w);
         } else {
-            emit_field_read(schema, fl, w);
+            emit_field_read(schema, fl, ctx, w);
         }
     }
 
@@ -616,6 +612,7 @@ pub(super) fn emit_tail_field_read(
     field: &FieldLineage,
     kind: Tail,
     optional_counter: &mut usize,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let optional = matches!(&field.source_ty, ResolvedTypeRef::Optional(_));
@@ -669,7 +666,7 @@ pub(super) fn emit_tail_field_read(
         ty => (ty, false),
     };
     let mut value = adapt_tail_value(
-        tail::read(&field.source_ty, kind, &field.source_name),
+        tail::read(&field.source_ty, kind, &field.source_name, ctx),
         target_ty,
         kind,
     );
@@ -702,7 +699,12 @@ fn adapt_tail_value(mut value: String, mut target_ty: &ResolvedTypeRef, kind: Ta
     value
 }
 
-pub(crate) fn emit_field_read(schema: &ResolvedSchema, fl: &FieldLineage, w: &mut CodeWriter) {
+pub(crate) fn emit_field_read(
+    schema: &ResolvedSchema,
+    fl: &FieldLineage,
+    ctx: &CodegenContext,
+    w: &mut CodeWriter,
+) {
     match &fl.mapping {
         FieldMapping::Discard => {
             if let ResolvedTypeRef::Array(inner) = &fl.source_ty
@@ -739,7 +741,7 @@ pub(crate) fn emit_field_read(schema: &ResolvedSchema, fl: &FieldLineage, w: &mu
                 w.line(&format!("let {target_name} = LazyView::new(&__buf[__{target_name}_start..*__pos], {some_fn});"));
                 return;
             }
-            let expr = emit_read_expr(&fl.source_ty);
+            let expr = emit_read_expr(&fl.source_ty, ctx);
             w.line(&format!("let {target_name} = {expr};"));
         }
         FieldMapping::Cast {
@@ -765,7 +767,7 @@ pub(crate) fn emit_field_read(schema: &ResolvedSchema, fl: &FieldLineage, w: &mu
                 ));
                 return;
             }
-            let rhs = match emit_cast_value(from, to) {
+            let rhs = match emit_cast_value(from, to, ctx) {
                 CastExpr::Inline(e) | CastExpr::Block(e) => e,
             };
             w.line(&format!("let {target_name} = {rhs};"));
@@ -773,11 +775,11 @@ pub(crate) fn emit_field_read(schema: &ResolvedSchema, fl: &FieldLineage, w: &mu
     }
 }
 
-pub(crate) fn emit_read_expr(ty: &ResolvedTypeRef) -> String {
-    let info = type_info(ty);
+pub(crate) fn emit_read_expr(ty: &ResolvedTypeRef, ctx: &CodegenContext) -> String {
+    let info = ctx.type_info(ty);
     match ty {
         ResolvedTypeRef::Scalar(id) => {
-            let extra = if is_intern_infected(id) {
+            let extra = if ctx.record_uses_intern(id) {
                 ", __table"
             } else {
                 ""
@@ -792,7 +794,7 @@ pub(crate) fn emit_read_expr(ty: &ResolvedTypeRef) -> String {
             )
         }
         ResolvedTypeRef::Union(id) => {
-            let extra = if is_union_intern_infected(id) {
+            let extra = if ctx.union_read_uses_intern(id) {
                 ", __table"
             } else {
                 ""
@@ -812,12 +814,13 @@ pub(crate) fn emit_read_expr(ty: &ResolvedTypeRef) -> String {
             if let ResolvedTypeRef::Scalar(id) = inner.as_ref()
                 && is_bulk_castable_scalar(&id.name)
             {
-                let rust_type = type_info(inner).rust_type;
+                let rust_type = ctx.type_info(inner).rust_type;
                 return format!("read_pod_array::<{rust_type}>(__buf, __pos)?");
             }
-            let inner_expr = emit_read_expr(inner);
+            let min_bytes = wire_fixed_size(inner).unwrap_or(0);
+            let inner_expr = emit_read_expr(inner, ctx);
             format!(
-                "{{ let __n = read_array_len(__buf, __pos)?; let mut __v = PojocVec::with_capacity(__n); for _ in 0..__n {{ __v.push({inner_expr}); }} __v }}"
+                "{{ let (__n, __cap) = read_collection_len(__buf, __pos, {min_bytes})?; let mut __v = PojocVec::with_capacity(__cap); for _ in 0..__n {{ __v.push({inner_expr}); }} __v }}"
             )
         }
         ResolvedTypeRef::FixedArray(inner, n) => {
@@ -827,10 +830,10 @@ pub(crate) fn emit_read_expr(ty: &ResolvedTypeRef) -> String {
             if let ResolvedTypeRef::Scalar(id) = inner.as_ref()
                 && is_bulk_castable_scalar(&id.name)
             {
-                let rust_type = type_info(inner).rust_type;
+                let rust_type = ctx.type_info(inner).rust_type;
                 return format!("read_fixed_pod_array::<{rust_type}, {n}>(__buf, __pos)?");
             }
-            let inner_expr = emit_read_expr(inner);
+            let inner_expr = emit_read_expr(inner, ctx);
             let init = if let WireSize::Fixed(_) = type_info(inner).wire_size {
                 let default = type_info(inner).default_expr;
                 format!("[{default}; {n}]")
@@ -853,18 +856,21 @@ pub(crate) fn emit_read_expr(ty: &ResolvedTypeRef) -> String {
             format!("read_fixed_delta_array::<{inner_rust}, {n}>(__buf, __pos)?")
         }
         ResolvedTypeRef::Map(k_ty, v_ty) => {
-            let ke = emit_read_expr(k_ty);
-            let ve = emit_read_expr(v_ty);
+            let min_bytes = wire_fixed_size(k_ty)
+                .unwrap_or(0)
+                .saturating_add(wire_fixed_size(v_ty).unwrap_or(0));
+            let ke = emit_read_expr(k_ty, ctx);
+            let ve = emit_read_expr(v_ty, ctx);
             format!(
-                "{{ let __n = read_array_len(__buf, __pos)?; let mut __m = PojocMap::with_capacity_and_hasher(__n, Default::default()); for _ in 0..__n {{ let __k = {ke}; let __v = {ve}; __m.insert(__k, __v); }} __m }}"
+                "{{ let (__n, __cap) = read_collection_len(__buf, __pos, {min_bytes})?; let mut __m = PojocMap::with_capacity_and_hasher(__cap, Default::default()); for _ in 0..__n {{ let __k = {ke}; let __v = {ve}; __m.insert(__k, __v); }} __m }}"
             )
         }
         ResolvedTypeRef::FixedMap(k_ty, v_ty, n) => {
             if *n == 0 {
                 return "{ PojocFixedMap::with_capacity(0) }".to_string();
             }
-            let ke = emit_read_expr(k_ty);
-            let ve = emit_read_expr(v_ty);
+            let ke = emit_read_expr(k_ty, ctx);
+            let ve = emit_read_expr(v_ty, ctx);
             format!(
                 "{{ let mut __m = PojocFixedMap::with_capacity({n}); \
          for _ in 0..{n} {{ let __k = {ke}; let __v = {ve}; __m.push((__k, __v)); }} \
@@ -874,7 +880,7 @@ pub(crate) fn emit_read_expr(ty: &ResolvedTypeRef) -> String {
         ResolvedTypeRef::Tuple(elements) => {
             let inner = elements
                 .iter()
-                .map(emit_read_expr)
+                .map(|e| emit_read_expr(e, ctx))
                 .collect::<Vec<_>>()
                 .join(", ");
             format!("({inner})")
@@ -890,15 +896,15 @@ pub(crate) fn emit_read_expr(ty: &ResolvedTypeRef) -> String {
             )
         }
         ResolvedTypeRef::Optional(inner) => {
-            let inner_expr = emit_read_expr(inner);
+            let inner_expr = emit_read_expr(inner, ctx);
             format!("if read_u8(__buf, __pos)? != 0 {{ Some({inner_expr}) }} else {{ None }}")
         }
         ResolvedTypeRef::Boxed(inner) => {
-            let inner_expr = emit_read_expr(inner);
+            let inner_expr = emit_read_expr(inner, ctx);
             format!("Box::new({inner_expr})")
         }
         // transparent on the wire; the constraint check is emitted separately by the caller
-        ResolvedTypeRef::Constrained { inner, .. } => emit_read_expr(inner),
+        ResolvedTypeRef::Constrained { inner, .. } => emit_read_expr(inner, ctx),
         ResolvedTypeRef::Interned(_) => "read_interned_string_ref(__table, __buf, __pos)?".into(),
         ResolvedTypeRef::ImportedSchema { .. } => {
             format!("{}(__buf, __pos)?", info.read_fn)
@@ -910,10 +916,11 @@ pub(crate) fn emit_read_expr(ty: &ResolvedTypeRef) -> String {
 pub(crate) fn emit_fixed_field_read(
     schema: &ResolvedSchema,
     fl: &FieldLineage,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     if !can_read_unchecked(schema, fl) {
-        emit_field_read(schema, fl, w);
+        emit_field_read(schema, fl, ctx, w);
         return;
     }
     let source_ty = &fl.source_ty;
@@ -1009,6 +1016,7 @@ pub(crate) fn emit_field_mapping_arm(
     fl: &FieldLineage,
     inner: &ResolvedTypeRef,
     __present: &str,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     match &fl.mapping {
@@ -1050,7 +1058,7 @@ pub(crate) fn emit_field_mapping_arm(
                 }
                 return;
             }
-            let inner_expr = emit_read_expr(inner);
+            let inner_expr = emit_read_expr(inner, ctx);
             w.line(&format!(
                 "let {target_name} = if {__present} {{ Some({inner_expr}) }} else {{ None }};"
             ));
@@ -1086,7 +1094,7 @@ pub(crate) fn emit_field_mapping_arm(
                 ResolvedTypeRef::Optional(t) => (&**t, true),
                 t => (t, false),
             };
-            let rhs = match emit_cast_value(inner, target_inner) {
+            let rhs = match emit_cast_value(inner, target_inner, ctx) {
                 CastExpr::Inline(e) | CastExpr::Block(e) => e,
             };
             if optional_out {
@@ -1201,12 +1209,16 @@ pub(crate) enum CastExpr {
     Block(String),
 }
 
-pub(crate) fn emit_cast_value(from: &ResolvedTypeRef, to: &ResolvedTypeRef) -> CastExpr {
+pub(crate) fn emit_cast_value(
+    from: &ResolvedTypeRef,
+    to: &ResolvedTypeRef,
+    ctx: &CodegenContext,
+) -> CastExpr {
     use ResolvedTypeRef::*;
     match (from, to) {
         (Scalar(f), Scalar(t)) if is_primitive(&f.name) && is_primitive(&t.name) => {
-            let fi = type_info(from);
-            let ti = type_info(to);
+            let fi = ctx.type_info(from);
+            let ti = ctx.type_info(to);
             if f.name == t.name {
                 CastExpr::Inline(format!("{}(__buf, __pos)?", fi.read_fn))
             } else {
@@ -1214,7 +1226,7 @@ pub(crate) fn emit_cast_value(from: &ResolvedTypeRef, to: &ResolvedTypeRef) -> C
             }
         }
 
-        (Scalar(_), Scalar(_)) => CastExpr::Inline(emit_read_expr(from)),
+        (Scalar(_), Scalar(_)) => CastExpr::Inline(emit_read_expr(from, ctx)),
 
         (FixedString(from_n), FixedString(to_n)) => {
             let copy_n = (*from_n).min(*to_n);
@@ -1226,17 +1238,30 @@ pub(crate) fn emit_cast_value(from: &ResolvedTypeRef, to: &ResolvedTypeRef) -> C
             ))
         }
 
-        (FixedMap(fk, fv, from_n), FixedMap(_, _, to_n)) => {
-            let ke = emit_read_expr(fk);
-            let ve = emit_read_expr(fv);
+        (FixedMap(fk, fv, from_n), FixedMap(tk, tv, to_n)) => {
+            let ke = emit_read_expr(fk, ctx);
+            let ve = emit_read_expr(fv, ctx);
             if *to_n == 0 {
-                return CastExpr::Inline("{ PojocFixedMap::with_capacity(0) }".to_string());
+                if *from_n == 0 {
+                    return CastExpr::Inline("{ PojocFixedMap::with_capacity(0) }".to_string());
+                }
+                return CastExpr::Block(format!(
+                    "{{ for _ in 0..{from_n} {{ let _ = {ke}; let _ = {ve}; }} \
+                     PojocFixedMap::with_capacity(0) }}"
+                ));
             }
             if from_n <= to_n {
+                let pad = if from_n < to_n {
+                    let kd = type_info(tk).default_expr;
+                    let vd = type_info(tv).default_expr;
+                    format!(" for _ in {from_n}..{to_n} {{ __m.push(({kd}, {vd})); }}")
+                } else {
+                    String::new()
+                };
                 CastExpr::Block(format!(
                     "{{ let mut __m = PojocFixedMap::with_capacity({to_n}); \
-                     for _ in 0..{from_n} {{ let __k = {ke}; let __v = {ve}; __m.push((__k, __v)); }} \
-                     __m }}"
+                     for _ in 0..{from_n} {{ let __k = {ke}; let __v = {ve}; __m.push((__k, __v)); }}\
+                     {pad} __m }}"
                 ))
             } else {
                 CastExpr::Block(format!(
@@ -1251,8 +1276,8 @@ pub(crate) fn emit_cast_value(from: &ResolvedTypeRef, to: &ResolvedTypeRef) -> C
         }
 
         (FixedArray(elem, n), Map(_, v_ty)) => {
-            let elem_expr = emit_read_expr(elem);
-            let v_rust = type_info(v_ty).rust_type;
+            let elem_expr = emit_read_expr(elem, ctx);
+            let v_rust = ctx.type_info(v_ty).rust_type;
             CastExpr::Block(format!(
                 "{{ let mut __m = PojocMap::with_capacity_and_hasher({n}, Default::default()); \
                  for __i in 0i32..{n} {{ let __v: {v_rust} = {elem_expr}; __m.insert(__i, __v); }} \
@@ -1292,31 +1317,31 @@ pub(crate) fn emit_cast_value(from: &ResolvedTypeRef, to: &ResolvedTypeRef) -> C
         }
 
         (from_ty, Optional(to_inner)) if !matches!(from_ty, Optional(_)) => {
-            let inner_expr = match emit_cast_value(from_ty, to_inner) {
+            let inner_expr = match emit_cast_value(from_ty, to_inner, ctx) {
                 CastExpr::Inline(e) | CastExpr::Block(e) => e,
             };
             CastExpr::Inline(format!("Some({inner_expr})"))
         }
 
         (Boxed(f_inner), Boxed(t_inner)) => {
-            let inner_expr = match emit_cast_value(f_inner, t_inner) {
+            let inner_expr = match emit_cast_value(f_inner, t_inner, ctx) {
                 CastExpr::Inline(e) | CastExpr::Block(e) => e,
             };
             CastExpr::Inline(format!("Box::new({inner_expr})"))
         }
 
         (from_ty, Boxed(to_inner)) if !matches!(from_ty, Boxed(_)) => {
-            let inner_expr = match emit_cast_value(from_ty, to_inner) {
+            let inner_expr = match emit_cast_value(from_ty, to_inner, ctx) {
                 CastExpr::Inline(e) | CastExpr::Block(e) => e,
             };
             CastExpr::Inline(format!("Box::new({inner_expr})"))
         }
 
         (Boxed(from_inner), to_ty) if !matches!(to_ty, Boxed(_)) => {
-            emit_cast_value(from_inner, to_ty)
+            emit_cast_value(from_inner, to_ty, ctx)
         }
 
-        _ => CastExpr::Inline(emit_read_expr(from)),
+        _ => CastExpr::Inline(emit_read_expr(from, ctx)),
     }
 }
 
@@ -1326,6 +1351,7 @@ fn emit_struct_cast_body(
     source: &[FieldIR],
     target: &ResolvedType,
     tail: Option<Tail>,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let target_fields: HashMap<_, _> = target.fields.iter().map(|f| (f.id, f)).collect();
@@ -1348,7 +1374,7 @@ fn emit_struct_cast_body(
         match target_fields.get(&field.id) {
             Some(dst) if dst.lazy && dst.ty == field.ty && tail.is_none() => {
                 let mut layout_bit = bit - usize::from(present.is_some());
-                emit_type_field_read(name, dst, &mut layout_bit, w);
+                emit_type_field_read(name, dst, &mut layout_bit, ctx, w);
             }
             Some(dst) if !dst.lazy || dst.ty == field.ty => {
                 let dst_ty = match &dst.ty {
@@ -1356,11 +1382,11 @@ fn emit_struct_cast_body(
                     _ => &dst.ty,
                 };
                 let mut value = if let Some(tail) = tail {
-                    adapt_tail_value(tail::read(source_ty, tail, &field.name), dst_ty, tail)
+                    adapt_tail_value(tail::read(source_ty, tail, &field.name, ctx), dst_ty, tail)
                 } else if source_ty == dst_ty {
-                    emit_read_expr(source_ty)
+                    emit_read_expr(source_ty, ctx)
                 } else {
-                    match emit_cast_value(source_ty, dst_ty) {
+                    match emit_cast_value(source_ty, dst_ty, ctx) {
                         CastExpr::Inline(value) | CastExpr::Block(value) => value,
                     }
                 };
@@ -1411,12 +1437,12 @@ fn emit_struct_cast_body(
 // body of a lazy field's decode_fn: `fn(&'buf [u8], &mut usize) -> PojocResult<T>`
 // where T is the field's declared (possibly Optional) type — the signature/name
 // are written by the caller, this only fills in the `{ ... }` block.
-fn emit_lazy_helper_body(ty: &ResolvedTypeRef, w: &mut CodeWriter) {
+fn emit_lazy_helper_body(ty: &ResolvedTypeRef, ctx: &CodegenContext, w: &mut CodeWriter) {
     if let ResolvedTypeRef::Optional(inner) = ty {
-        let body = emit_read_expr(inner);
+        let body = emit_read_expr(inner, ctx);
         w.line(&format!("Ok(Some({body}))"));
     } else {
-        let body = emit_read_expr(ty);
+        let body = emit_read_expr(ty, ctx);
         let result_body = body
             .strip_suffix('?')
             .map(|s| s.trim_end().to_string())
@@ -1425,7 +1451,7 @@ fn emit_lazy_helper_body(ty: &ResolvedTypeRef, w: &mut CodeWriter) {
     }
 }
 
-fn emit_lazy_helpers(schema: &ResolvedSchema, w: &mut CodeWriter) {
+fn emit_lazy_helpers(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
     let mut emitted: HashSet<String> = HashSet::new();
     let latest = schema.versions.last().unwrap();
 
@@ -1435,7 +1461,7 @@ fn emit_lazy_helpers(schema: &ResolvedSchema, w: &mut CodeWriter) {
         }
         let target_name = &fl.name;
         let ty = &fl.ty;
-        let rust_ty = type_info(ty).rust_type;
+        let rust_ty = ctx.type_info(ty).rust_type;
 
         let some_name = lazy_field_helper_name(&schema.name_hint, target_name);
         // if the value borrows the buffer, the reader must be generic over the input lifetime so it coerces to LazyView's fn pointer type
@@ -1450,7 +1476,7 @@ fn emit_lazy_helpers(schema: &ResolvedSchema, w: &mut CodeWriter) {
                 "fn {some_name}{lt}(__buf: {buf_ty}, __pos: &mut usize) -> PojocResult<{rust_ty}> {{"
             ));
             w.indent();
-            emit_lazy_helper_body(ty, w);
+            emit_lazy_helper_body(ty, ctx, w);
             w.dedent();
             w.line("}");
             w.blank();
@@ -1469,7 +1495,7 @@ pub(crate) fn lazy_field_helper_name(type_name: &str, field_name: &str) -> Strin
 // mirrors emit_lazy_helpers but for lazy fields on any named type nested
 // elsewhere (e.g. a union payload struct) — read via emit_type_readers'
 // `read_foo`, not the root's per-version decode_vN.
-fn emit_type_lazy_helpers(schema: &ResolvedSchema, w: &mut CodeWriter) {
+fn emit_type_lazy_helpers(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
     let latest = latest_by_name(&schema.types.types);
     let mut names: Vec<&String> = latest.keys().collect();
     names.sort();
@@ -1481,7 +1507,7 @@ fn emit_type_lazy_helpers(schema: &ResolvedSchema, w: &mut CodeWriter) {
                 continue;
             }
             let ty = &field.ty;
-            let rust_ty = type_info(ty).rust_type;
+            let rust_ty = ctx.type_info(ty).rust_type;
             let helper_name = lazy_field_helper_name(name, &field.name);
             let (lt, buf_ty) = if rust_ty.contains("'buf") {
                 ("<'buf>", "&'buf [u8]")
@@ -1493,7 +1519,7 @@ fn emit_type_lazy_helpers(schema: &ResolvedSchema, w: &mut CodeWriter) {
                 "fn {helper_name}{lt}(__buf: {buf_ty}, __pos: &mut usize) -> PojocResult<{rust_ty}> {{"
             ));
             w.indent();
-            emit_lazy_helper_body(ty, w);
+            emit_lazy_helper_body(ty, ctx, w);
             w.dedent();
             w.line("}");
             w.blank();
