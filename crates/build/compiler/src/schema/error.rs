@@ -66,6 +66,13 @@ impl IndexableError for LexError {
     }
 }
 
+#[derive(Debug)]
+pub struct IntRangeBounds {
+    pub value: i128,
+    pub min: i128,
+    pub max: i128,
+}
+
 #[derive(Debug, Error)]
 pub enum AnalysisError {
     #[error("unknown type '{name}' referenced in version {version}")]
@@ -245,14 +252,14 @@ pub enum AnalysisError {
     },
 
     #[error(
-        "field '{field}' in version {version}'s default value {value} is out of range (min: {min}, max: {max})"
+        "field '{field}' in version {version}'s default value {} is out of range (min: {}, max: {})",
+        bounds.value,
+        bounds.min,
+        bounds.max
     )]
     IntDefaultOutOfRange {
         field: String,
-        value: i128,
-        min: i128,
-        max: i128,
-        type_name: String,
+        bounds: Box<IntRangeBounds>,
         version: i128,
         span: Span,
         line: u32,
@@ -431,9 +438,9 @@ pub enum AnalysisError {
         "version {version}: field '{field}' can't be retyped from '{old_type}' to unrelated type '{new_type}' — add a new field instead"
     )]
     IncompatibleStructRetype {
-        field: String,
-        old_type: String,
-        new_type: String,
+        field: Box<str>,
+        old_type: Box<str>,
+        new_type: Box<str>,
         version: i128,
         span: Span,
         line: u32,

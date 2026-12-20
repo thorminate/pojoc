@@ -1,7 +1,9 @@
+use super::super::plan::WireType;
 use super::super::readers::fixed_scalar;
 use super::access::Access;
 use super::records::bitmap;
-use super::{Op, Program, call, cast, literal, tag};
+use super::{Op, Program, call, literal};
+use crate::schema::ir::layout::Tail;
 use std::fmt::Write;
 
 impl Program<'_> {
@@ -18,16 +20,20 @@ impl Program<'_> {
             .iter()
             .enumerate()
             .filter_map(|(index, field)| {
-                if field.bit.is_some()
-                    || cast(field.spec)
-                    || tag(field.ty) != "array"
-                    || tag(&field.ty[1]) != "record"
-                    || field.ty[1][1] != field.ty[1][2]
-                {
+                if field.bit.is_some() || field.spec.cast {
                     return None;
                 }
-                let record = self.record(scope, &field.ty[1], false);
-                Some((index, field, record, self.fixed_layout(record)?))
+                let WireType::Array { item, count } = field.ty else {
+                    return None;
+                };
+                let WireType::Record { wire, current } = item.as_ref() else {
+                    return None;
+                };
+                if wire != current {
+                    return None;
+                }
+                let record = self.record_id(scope, current);
+                Some((index, field, *count, record, self.fixed_layout(record)?))
             })
             .collect();
         if rows.is_empty() {
@@ -46,7 +52,7 @@ impl Program<'_> {
         ]);
         let names = rows
             .iter()
-            .map(|(_, field, _, _)| literal(field.spec))
+            .map(|(_, field, _, _, _)| literal(field.spec))
             .collect::<Vec<_>>()
             .join(" | ");
         if names.chars().count() + "type __RowField = ;".len()
@@ -55,7 +61,7 @@ impl Program<'_> {
             writeln!(out, "\ntype __RowField = {names};").unwrap();
         } else {
             out.push_str("\ntype __RowField =\n");
-            for (i, (_, field, _, _)) in rows.iter().enumerate() {
+            for (i, (_, field, _, _, _)) in rows.iter().enumerate() {
                 let end = if i + 1 == rows.len() { ";" } else { "" };
                 writeln!(out, "  | {}{end}", literal(field.spec)).unwrap();
             }
@@ -82,7 +88,7 @@ function __openRows(r: Envelope, field: __RowField) {
         } else {
             self.use_symbol("emptyTable").into()
         };
-        for (index, field, record, width) in rows {
+        for (index, field, count, record, width) in rows {
             let key = literal(field.spec);
             let read = self.fixed_row_field(record);
             writeln!(out, "    case {key}: {{").unwrap();
@@ -113,12 +119,11 @@ function __openRows(r: Envelope, field: __RowField) {
                 ],
                 ";",
             );
-            let size = &field.ty[2];
-            let row_count = if field.spec["tail"][0] == "fixedItems" {
+            let row_count = if matches!(field.spec.tail, Some(Tail::FixedItems(_))) {
                 self.use_symbol("tailArrayCount");
                 format!("tailArrayCount(r, {width})")
             } else {
-                self.array_count(size)
+                self.array_count(count)
             };
             call(
                 out,
@@ -144,7 +149,7 @@ function __openRows(r: Envelope, field: __RowField) {
             );
             let mut offset = 0;
             for field in self.layouts[layout].fields {
-                let ty = &field["ty"];
+                let ty = &field.ty;
                 let (accessor, width) = fixed_scalar(ty).unwrap();
                 let position = if offset == 0 {
                     "pos".to_owned()
@@ -153,7 +158,11 @@ function __openRows(r: Envelope, field: __RowField) {
                 };
                 writeln!(out, "    case {}:", literal(field)).unwrap();
                 let endian = if width == 1 { "" } else { ", true" };
-                let compare = if ty == "bool" { " !== 0" } else { "" };
+                let compare = if ty.is_primitive("bool") {
+                    " !== 0"
+                } else {
+                    ""
+                };
                 writeln!(
                     out,
                     "      return cursorView(r).{accessor}({position}{endian}){compare};"

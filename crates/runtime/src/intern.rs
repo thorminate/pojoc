@@ -128,10 +128,10 @@ pub fn write_interned_payload<const VERSION_LEN: usize>(
 pub fn read_intern_table<'a>(buf: &'a [u8], pos: &mut usize) -> PojocResult<Vec<&'a str>> {
     let count = read_array_len(buf, pos)?;
     // Every table entry has at least a one-byte string length prefix.
-    if count > buf.len().saturating_sub(*pos) {
+    if count > crate::decode::MAX_COLLECTION_ELEMENTS || count > buf.len().saturating_sub(*pos) {
         return Err(Error::InvalidLength);
     }
-    let mut table = Vec::with_capacity(count);
+    let mut table = Vec::with_capacity(count.min(4096));
     for _ in 0..count {
         table.push(read_string(buf, pos)?);
     }

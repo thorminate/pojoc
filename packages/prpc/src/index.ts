@@ -2,7 +2,23 @@ import WebSocket, { WebSocketServer } from "ws";
 import type { Server } from "node:http";
 import { reservedMethodNames } from "./method-names.ts";
 
-import { BODY_LIMIT, DEADLINE, EVENT, EVENT_PROTOCOL, PROTOCOL_VERSION, readCallId, RpcError } from "./wire.ts";
+import {
+  BODY_LIMIT,
+  CALL,
+  DEADLINE,
+  EVENT,
+  EVENT_PROTOCOL,
+  FAILURE,
+  HELLO,
+  LIMIT,
+  PROTOCOL_VERSION,
+  READY,
+  RESULT,
+  RpcError,
+  readCallId,
+  writeFrame,
+} from "./wire.ts";
+import { runClientSession } from "./session.ts";
 import { httpClientMethod, httpHandler } from "./http.ts";
 export { BODY_LIMIT, DEADLINE, readVarint, RpcError } from "./wire.ts";
 
@@ -172,7 +188,12 @@ export function defineService<M extends Methods>(
       return httpHandler(path, masks, bind(handlers), new Set(methodsById.filter(({method}) => method.httpGet).map(({id}) => id)), httpBodyLimit);
     },
     client: createClient,
-    async connect(url: string | URL, options: { versions?: VersionOptions<M>; onEvent?: (id: number, bytes: Uint8Array) => void } = {}) {
+    async connect(url: string | URL, options: {
+      bodyLimit?: number;
+      versions?: VersionOptions<M>;
+      onEvent?: (id: number, bytes: Uint8Array) => void;
+      onClose?: () => void;
+    } = {}) {
       const endpoint = new URL(url);
       endpoint.pathname = path;
       if (!supportsPayloads) throw new RpcError("unsupported_operation");
@@ -182,12 +203,23 @@ export function defineService<M extends Methods>(
         if (choices?.request) offered[2 * id] &= versionMask(choices.request);
         if (choices?.response) offered[2 * id + 1] &= versionMask(choices.response);
       }
-      const session = await connect(endpoint, offered, options.onEvent);
+      const session = await connect(endpoint, offered, {
+        bodyLimit: options.bodyLimit,
+        onEvent: options.onEvent,
+        onClose: options.onClose,
+      });
       const client = Object.fromEntries(methodsById.map(({ name, method, id }) => [
-        name, (input: unknown) => session.call(
-          id, version => method.request.encodePayload!(input, version),
-          (bytes, version) => method.response.decodePayload!(bytes, version),
-        ),
+        name, async (input: unknown) => {
+          const { bytes, version } = await session.call(
+            id,
+            version => method.request.encodePayload!(input, version),
+          );
+          try {
+            return method.response.decodePayload!(bytes, version);
+          } catch (error) {
+            throw rpcError(error, "invalid_response");
+          }
+        },
       ])) as Client<M>;
       return Object.assign(client, { connection: { close: session.close } });
     },
@@ -214,31 +246,16 @@ function rpcError(error: unknown, fallback: string) {
   return error instanceof RpcError ? error : new RpcError(fallback);
 }
 
-const HELLO = 0, READY = 1, CALL = 2, RESULT = 3, FAILURE = 4;
-const LIMIT = 64;
-const SOCKET_OPTIONS = { maxPayload: BODY_LIMIT + 7, perMessageDeflate: false };
+const INTERNAL_ERROR = Buffer.from("internal_error");
+
+function failureBody(code: string, bodyLimit: number): Buffer {
+  const reason = Buffer.from(code);
+  if (reason.length <= bodyLimit) return reason;
+  return INTERNAL_ERROR.subarray(0, Math.min(bodyLimit, INTERNAL_ERROR.length));
+}
 
 function latest(mask: number): number {
   return 32 - Math.clz32(mask);
-}
-
-function varintSize(id: number): number {
-  return Math.ceil((32 - Math.clz32(id)) / 7);
-}
-
-function frame(type: number, id: number, body: Uint8Array, operation?: number) {
-  let offset = operation === undefined ? 1 : 2;
-  const idSize = varintSize(id);
-  const message = Buffer.allocUnsafe(offset + idSize + body.length);
-  message[0] = type;
-  if (operation !== undefined) message[1] = operation;
-  while (id >= 128) {
-    message[offset++] = (id & 127) | 128;
-    id >>>= 7;
-  }
-  message[offset++] = id;
-  message.set(body, offset);
-  return message;
 }
 
 function reply(socket: WebSocket, type: number, id: number, body: Uint8Array, bodyLimit = BODY_LIMIT) {
@@ -247,7 +264,7 @@ function reply(socket: WebSocket, type: number, id: number, body: Uint8Array, bo
     socket.terminate();
     return;
   }
-  socket.send(frame(type, id, body));
+  socket.send(writeFrame(type, id, body));
 }
 
 type SocketOperations = ReadonlyMap<number, (body: Uint8Array, requestVersion: number, responseVersion: number, peer: SocketPeer) => Uint8Array | Promise<Uint8Array>>;
@@ -261,7 +278,10 @@ function attach(
   if (attachedServers.has(server)) throw new Error("This server already has a pRPC service");
   if (!Number.isSafeInteger(bodyLimit) || bodyLimit < 1) throw new RangeError("Invalid pRPC body limit");
   const listener = new WebSocketServer({
-    ...SOCKET_OPTIONS, maxPayload: Math.max(514, bodyLimit + 7), server, path,
+    perMessageDeflate: false,
+    maxPayload: Math.max(514, bodyLimit + 7),
+    server,
+    path,
     verifyClient: origin === undefined ? undefined : (info: { origin: string }) => info.origin === origin,
   });
   attachedServers.add(server);
@@ -313,21 +333,20 @@ function attach(
       const { id, offset } = header;
       if (id === 0 || pending.has(id)) return socket.close(1002);
       if (pending.size >= LIMIT) {
-        reply(socket, FAILURE, id, Buffer.from("too_many_calls"));
+        reply(socket, FAILURE, id, failureBody("too_many_calls", bodyLimit), bodyLimit);
         return;
       }
       const requestVersion = versions[operation * 2];
       const responseVersion = versions[operation * 2 + 1];
       const handle = operations.get(operation);
       if (!handle || !requestVersion || !responseVersion) {
-        reply(socket, FAILURE, id, Buffer.from("unsupported_operation"));
+        reply(socket, FAILURE, id, failureBody("unsupported_operation", bodyLimit), bodyLimit);
         return;
       }
       pending.add(id);
       function fail(error: unknown) {
         pending.delete(id);
-        const reason = Buffer.from(rpcError(error, "internal_error").code);
-        reply(socket, FAILURE, id, reason.length <= bodyLimit ? reason : Buffer.from("internal_error"), bodyLimit);
+        reply(socket, FAILURE, id, failureBody(rpcError(error, "internal_error").code, bodyLimit), bodyLimit);
       }
       function succeed(result: Uint8Array) {
         pending.delete(id);
@@ -352,119 +371,45 @@ function attach(
 
 const attachedServers = new WeakSet<Server>();
 
-type PendingCall = {
-  resolve: (body: Uint8Array) => void;
-  reject: (error: Error) => void;
-  timer: ReturnType<typeof setTimeout>;
-};
-
-async function connect(url: URL, offered: number[], onEvent?: (id: number, bytes: Uint8Array) => void) {
-  const socket = new WebSocket(url, onEvent ? [EVENT_PROTOCOL] : [], SOCKET_OPTIONS);
-  const pending = new Map<number, PendingCall>();
-  let versions: Buffer | undefined;
-  let nextId = 0;
-
-  const ready = new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      reject(new RpcError("request_timeout"));
-      socket.terminate();
-    }, DEADLINE);
-    socket.once("open", () => socket.send(Buffer.from([HELLO, PROTOCOL_VERSION, ...offered])));
-    socket.on("error", reject);
-    socket.once("close", () => {
-      clearTimeout(timer);
-      const error = new RpcError("connection_closed");
-      reject(error);
-      for (const call of pending.values()) {
-        clearTimeout(call.timer);
-        call.reject(error);
-      }
-      pending.clear();
-    });
-    socket.on("message", (message, binary) => {
-      if (!binary || !Buffer.isBuffer(message)) return socket.close(1002);
-      if (!versions) {
-        if (message.length !== 2 + offered.length || message[0] !== READY || message[1] !== PROTOCOL_VERSION ||
-            message.subarray(2).some((v, index) => v > 8 || (v > 0 && !(offered[index] & (1 << (v - 1)))))) {
-          return socket.close(1002);
-        }
-        versions = message.subarray(2);
-        clearTimeout(timer);
-        resolve();
-        return;
-      }
-      if (message[0] === EVENT && onEvent) {
-        if (message.length < 2 || message.length - 2 > BODY_LIMIT) return socket.close(1002);
-        try { onEvent(message[1], message.subarray(2)); }
-        catch { socket.close(1002); }
-        return;
-      }
-      if (message.length < 2 || (message[0] !== RESULT && message[0] !== FAILURE)) {
-        return socket.close(1002);
-      }
-      let header;
-      try {
-        header = readCallId(message, 1);
-      } catch {
-        return socket.close(1002);
-      }
-      const { id, offset } = header;
-      if (id === 0 || message.length - offset > BODY_LIMIT) return socket.close(1002);
-      const call = pending.get(id);
-      if (!call) return; // A reply can arrive after its caller's deadline.
-      pending.delete(id);
-      clearTimeout(call.timer);
-      try {
-        if (message[0] === FAILURE) throw new RpcError(message.toString("utf8", offset));
-        call.resolve(message.subarray(offset));
-      } catch (error) {
-        call.reject(error instanceof Error ? error : new RpcError("invalid_response"));
-      }
-    });
-  });
-
-  await ready;
-  const selected = versions!;
-
-  async function call<Reply>(
-    operation: number,
-    encode: (version: number) => Uint8Array,
-    decode: (bytes: Uint8Array, version: number) => Reply,
-  ): Promise<Reply> {
-    if (socket.readyState !== WebSocket.OPEN) throw new RpcError("connection_closed");
-    if (pending.size >= LIMIT) throw new RpcError("too_many_calls");
-    const requestVersion = selected[operation * 2];
-    const responseVersion = selected[operation * 2 + 1];
-    if (!requestVersion || !responseVersion) throw new RpcError("unsupported_operation");
-    let bytes: Uint8Array;
-    try {
-      bytes = encode(requestVersion);
-    } catch (error) {
-      throw rpcError(error, "invalid_request");
-    }
-    if (bytes.length > BODY_LIMIT) throw new RpcError("body_too_large");
-    if (nextId === 0xffff_ffff) throw new RpcError("call_ids_exhausted");
-    const id = ++nextId;
-    const message = frame(CALL, id, bytes, operation);
-    const response = await new Promise<Uint8Array>((resolve, reject) => {
-      const timer = setTimeout(() => {
-        pending.delete(id);
-        reject(new RpcError("request_timeout"));
-      }, DEADLINE);
-      pending.set(id, { resolve, reject, timer });
-      socket.send(message, error => {
-        if (!error) return;
-        pending.delete(id);
-        clearTimeout(timer);
-        reject(error);
-      });
-    });
-    try {
-      return decode(response, responseVersion);
-    } catch (error) {
-      throw rpcError(error, "invalid_response");
-    }
+function connect(
+  url: URL,
+  offered: number[],
+  options: {
+    bodyLimit?: number;
+    onEvent?: (id: number, bytes: Uint8Array) => void;
+    onClose?: () => void;
+  } = {},
+) {
+  const { bodyLimit = BODY_LIMIT, onEvent, onClose } = options;
+  if (!Number.isSafeInteger(bodyLimit) || bodyLimit < 1) {
+    throw new RangeError("Invalid pRPC body limit");
   }
-
-  return { call, close: () => socket.close() };
+  const socket = new WebSocket(url, onEvent ? [EVENT_PROTOCOL] : [], {
+    maxPayload: Math.max(514, bodyLimit + 7),
+    perMessageDeflate: false,
+  });
+  return runClientSession(
+    {
+      isOpen: () => socket.readyState === WebSocket.OPEN,
+      protocol: () => socket.protocol,
+      send(bytes, onError) {
+        socket.send(bytes, (error) => {
+          if (error) onError(error);
+        });
+      },
+      close: () => socket.close(),
+      closeProtocolError: () => socket.close(1002),
+      abortHandshake: () => socket.terminate(),
+      listen({ onOpen, onMessage, onError, onClose: handleClose }) {
+        socket.once("open", onOpen);
+        socket.on("error", onError);
+        socket.once("close", handleClose);
+        socket.on("message", (message, binary) => {
+          onMessage(binary && Buffer.isBuffer(message) ? message : null);
+        });
+      },
+    },
+    offered,
+    { bodyLimit, onEvent, onClose },
+  );
 }

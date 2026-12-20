@@ -1,5 +1,5 @@
 use clap::{Parser, Subcommand, ValueEnum};
-use pojoc_build::codegen::{generate, typescript};
+use pojoc_build::codegen::{RustOptions, generate_with_options, typescript};
 use pojoc_build::schema::ImportOrchestrator;
 use std::collections::{BTreeSet, HashSet};
 use std::error::Error;
@@ -56,7 +56,10 @@ impl Target {
             eprint!("{}", warning.render(path));
         }
         match self {
-            Self::Rust => Ok(generate(&schema)),
+            Self::Rust => Ok(generate_with_options(
+                &schema,
+                RustOptions { emit_serde: false },
+            )),
             Self::Typescript => Ok(typescript::generate_with_options(
                 &schema,
                 typescript::GenerationOptions {
@@ -129,7 +132,6 @@ fn generate_inputs(out: &Path, target: Target, inputs: &[PathBuf]) -> Result<()>
         }
     }
 
-    pojoc_build::set_emit_serde(false);
     for path in &paths {
         if path.extension().is_some_and(|ext| ext == "prpc") {
             generate_service(path, out, target)?;

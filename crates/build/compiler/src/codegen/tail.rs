@@ -1,8 +1,8 @@
 use super::{decode, encode, writer::CodeWriter};
-use crate::core::types::{ResolvedTypeRef, is_bulk_castable_scalar, type_info};
+use crate::core::types::{CodegenContext, ResolvedTypeRef, is_bulk_castable_scalar, type_info};
 use crate::schema::ir::layout::{Tail, tail_value_type};
 
-pub(super) fn read(ty: &ResolvedTypeRef, tail: Tail, field: &str) -> String {
+pub(super) fn read(ty: &ResolvedTypeRef, tail: Tail, field: &str, ctx: &CodegenContext) -> String {
     let mut bounded = ty;
     if let ResolvedTypeRef::Optional(inner) = bounded {
         bounded = inner;
@@ -60,7 +60,7 @@ pub(super) fn read(ty: &ResolvedTypeRef, tail: Tail, field: &str) -> String {
                     "{{ let __n = tail_array_count(__buf, *__pos, {width})?; {count_guard} read_pod_array_count::<{ty}>(__buf, __pos, __n)? }}"
                 );
             }
-            let expr = decode::emit_read_expr(item);
+            let expr = decode::emit_read_expr(item, ctx);
             format!(
                 "{{ let __n = tail_array_count(__buf, *__pos, {width})?; {count_guard}                 check_object_count(__n)?; let mut __items = PojocVec::new();                 for _ in 0..__n {{ __items.push({expr}); }} __items }}"
             )
@@ -79,7 +79,13 @@ pub(super) fn skip(tail: Tail, w: &mut CodeWriter) {
     }
 }
 
-pub(super) fn write(ty: &ResolvedTypeRef, tail: Tail, value: &str, w: &mut CodeWriter) {
+pub(super) fn write(
+    ty: &ResolvedTypeRef,
+    tail: Tail,
+    value: &str,
+    ctx: &CodegenContext,
+    w: &mut CodeWriter,
+) {
     match tail {
         Tail::String => w.line(&format!("__buf.extend_from_slice({value}.as_bytes());")),
         Tail::Strings(n) => {
@@ -103,6 +109,7 @@ pub(super) fn write(ty: &ResolvedTypeRef, tail: Tail, value: &str, w: &mut CodeW
                     &encode::deref_if_copy(item, "__item"),
                     None,
                     true,
+                    ctx,
                     w,
                 );
                 w.dedent();

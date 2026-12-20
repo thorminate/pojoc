@@ -108,10 +108,6 @@ const fixedWidths: Record<FixedScalar, number> = {
   bool: 1,
 };
 
-function isFixedScalar(ty: unknown): ty is FixedScalar {
-  return typeof ty === "string" && Object.hasOwn(fixedWidths, ty);
-}
-
 function readFixedScalar(
   view: DataView,
   start: number,
@@ -342,12 +338,8 @@ function resized(bytes: Uint8Array, width: number): Uint8Array {
 
 export {
   littleEndian,
-  arrayOf,
   readPacked,
   integerKind,
-  fixedWidths,
-  isFixedScalar,
-  readFixedScalar,
   readScalar,
   sequence,
   typedValues,

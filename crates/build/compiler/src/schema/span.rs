@@ -45,12 +45,12 @@ impl LineIndex {
 
     /// converts a byte offset into a 0-indexed (line, character) position
     pub fn position(&self, source: &str, offset: usize) -> Position {
+        let clamped_end = source.floor_char_boundary(offset);
         let line_idx = self
             .line_starts
-            .binary_search(&offset)
+            .binary_search(&clamped_end)
             .unwrap_or_else(|insert_at| insert_at - 1);
         let line_start = self.line_starts[line_idx];
-        let clamped_end = offset.min(source.len());
 
         let character = source[line_start..clamped_end].encode_utf16().count();
 

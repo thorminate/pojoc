@@ -7,43 +7,43 @@ use crate::schema::ir::layout::{Tail, is_string, tail_value_type};
 use crate::schema::ir::lineage::*;
 use heck::ToSnakeCase;
 
-pub fn emit_encode_helpers(schema: &ResolvedSchema, w: &mut CodeWriter) {
+pub fn emit_encode_helpers(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
     emit_bitset_writers(schema, w);
-    emit_type_writers(schema, w);
-    emit_union_writers(schema, w);
+    emit_type_writers(schema, ctx, w);
+    emit_union_writers(schema, ctx, w);
 }
 
 pub fn emit_encode_vn_functions(
     schema: &ResolvedSchema,
-    infected: &std::collections::HashSet<String>,
+    ctx: &CodegenContext,
     imported: bool,
     w: &mut CodeWriter,
 ) {
-    let lt = if infected.contains(schema.name_hint.as_str()) {
+    let lt = if ctx.borrows_input(&schema.name_hint) {
         "<'buf>"
     } else {
         ""
     };
     for vl in &schema.lineage.versions {
-        emit_encode_vn_fn(schema, vl, lt, "", vl.tail, w);
+        emit_encode_vn_fn(schema, vl, lt, "", vl.tail, ctx, w);
         if imported {
-            emit_encode_vn_fn(schema, vl, lt, "inline_", None, w);
+            emit_encode_vn_fn(schema, vl, lt, "inline_", None, ctx, w);
         }
         w.blank();
     }
 }
 
-pub fn emit_size_hint_helpers(schema: &ResolvedSchema, w: &mut CodeWriter) {
-    emit_type_size_hints(schema, w);
-    emit_union_size_hints(schema, w);
+pub fn emit_size_hint_helpers(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
+    emit_type_size_hints(schema, ctx, w);
+    emit_union_size_hints(schema, ctx, w);
 }
 
 pub fn emit_size_hint_vn_functions(
     schema: &ResolvedSchema,
-    infected: &std::collections::HashSet<String>,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
-    let lt = if infected.contains(schema.name_hint.as_str()) {
+    let lt = if ctx.borrows_input(&schema.name_hint) {
         "<'buf>"
     } else {
         ""
@@ -70,7 +70,7 @@ pub(super) fn deref_if_copy(ty: &ResolvedTypeRef, var: &str) -> String {
 
 // one writer per resolved union version, frozen at that version's own
 // discriminant width forever — see ResolvedUnion::discriminant_width.
-fn emit_union_writers(schema: &ResolvedSchema, w: &mut CodeWriter) {
+fn emit_union_writers(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
     let latest_by_name = latest_by_name(&schema.unions.unions);
 
     let mut entries: Vec<(&TypeId, &ResolvedUnion)> = schema.unions.unions.iter().collect();
@@ -86,8 +86,12 @@ fn emit_union_writers(schema: &ResolvedSchema, w: &mut CodeWriter) {
         // only emit the overflow guard when this version's width is actually
         // narrower than Unknown's (latest) width — otherwise it's dead code.
         let overflow_possible = width < latest.discriminant_width();
-        let lt = if is_infected(name) { "<'buf>" } else { "" };
-        let interning = is_union_write_intern_infected(id);
+        let lt = if ctx.borrows_input(name) {
+            "<'buf>"
+        } else {
+            ""
+        };
+        let interning = ctx.union_write_uses_intern(id);
         let extra_param = if interning {
             if lt.is_empty() {
                 ", __interner: &mut InternBuilder<'_>"
@@ -126,7 +130,7 @@ fn emit_union_writers(schema: &ResolvedSchema, w: &mut CodeWriter) {
                 w.line("__buf.extend_from_slice(__payload.as_bytes());");
             } else {
                 w.line("let mut __tmp = Vec::new();");
-                emit_union_payload_write(schema, &variant.payload, w);
+                emit_union_payload_write(schema, &variant.payload, ctx, w);
                 w.line("write_varint32(__buf, u32::try_from(__tmp.len()).map_err(|_| Error::InvalidLength)?);");
                 w.line("__buf.extend_from_slice(&__tmp);");
             }
@@ -193,15 +197,15 @@ fn emit_bitset_writers(schema: &ResolvedSchema, w: &mut CodeWriter) {
     }
 }
 
-fn emit_type_writers(schema: &ResolvedSchema, w: &mut CodeWriter) {
+fn emit_type_writers(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
     let latest = latest_by_name(&schema.types.types);
     let mut records: Vec<_> = schema.types.types.iter().collect();
     records.sort_by_key(|(id, _)| (&id.name, id.version));
     for (id, resolved) in records {
         let (_, target) = latest[&id.name];
-        emit_type_writer(schema, id, resolved, target, None, w);
+        emit_type_writer(schema, id, resolved, target, None, ctx, w);
         if let Some(bounded) = &resolved.bounded {
-            emit_type_writer(schema, id, resolved, target, Some(bounded), w);
+            emit_type_writer(schema, id, resolved, target, Some(bounded), ctx, w);
         }
     }
 }
@@ -212,6 +216,7 @@ fn emit_type_writer(
     resolved: &ResolvedType,
     target: &ResolvedType,
     bounded: Option<&BoundedRecordLayout>,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let name = &id.name;
@@ -223,10 +228,14 @@ fn emit_type_writer(
     } else {
         ("__buf", "__value")
     };
-    let lt = if is_infected(name) { "<'buf>" } else { "" };
-    let fallible = is_constraint_infected(name);
+    let lt = if ctx.borrows_input(name) {
+        "<'buf>"
+    } else {
+        ""
+    };
+    let fallible = ctx.fallible_encode(name);
     let ret = if fallible { " -> PojocResult<()>" } else { "" };
-    let interning = is_intern_infected(id);
+    let interning = ctx.record_uses_intern(id);
     let extra_param = if interning {
         if lt.is_empty() {
             ", __interner: &mut InternBuilder<'_>"
@@ -249,9 +258,9 @@ fn emit_type_writer(
     }
     if std::ptr::eq(resolved, target) {
         emit_optional_header_write(fields, w);
-        emit_fields_write_loop(schema, fields, tail, w);
+        emit_fields_write_loop(schema, fields, tail, ctx, w);
     } else {
-        emit_record_version_write(schema, fields, target, tail, w);
+        emit_record_version_write(schema, fields, target, tail, ctx, w);
     }
     if fallible {
         w.line("Ok(())");
@@ -264,17 +273,18 @@ fn emit_type_writer(
 fn emit_union_payload_write(
     schema: &ResolvedSchema,
     payload: &ResolvedTypeRef,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     match payload {
         ResolvedTypeRef::Scalar(id) if !is_primitive(&id.name) => {
             // __payload is already &T here
-            let q = if is_constraint_infected(&id.name) {
+            let q = if ctx.fallible_encode(&id.name) {
                 "?"
             } else {
                 ""
             };
-            let extra = if is_intern_infected(id) {
+            let extra = if ctx.record_uses_intern(id) {
                 ", __interner"
             } else {
                 ""
@@ -299,7 +309,7 @@ fn emit_union_payload_write(
             w.indent();
             w.line("let __buf = &mut __tmp;");
             let accessor = deref_if_copy(payload, "__payload");
-            emit_write_expr(payload, &accessor, None, true, w);
+            emit_write_expr(payload, &accessor, None, true, ctx, w);
             w.dedent();
             w.line("}");
         }
@@ -331,12 +341,13 @@ fn emit_fields_write_loop(
     schema: &ResolvedSchema,
     fields: &[FieldIR],
     tail: Option<Tail>,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     for (index, field) in fields.iter().enumerate() {
         let tail = tail.filter(|_| index + 1 == fields.len());
         if field.lazy {
-            emit_lazy_encode(&field.name, &field.ty, schema, w);
+            emit_lazy_encode(&field.name, &field.ty, schema, ctx, w);
             continue;
         }
         let accessor = format!("__value.{}", field.name);
@@ -345,15 +356,15 @@ fn emit_fields_write_loop(
                 w.line(&format!("if let Some(__val) = &{accessor} {{"));
                 w.indent();
                 if let Some(tail) = tail {
-                    tail::write(inner, tail, "__val", w);
+                    tail::write(inner, tail, "__val", ctx, w);
                 } else {
-                    emit_write_expr(inner, &deref_if_copy(inner, "__val"), None, true, w);
+                    emit_write_expr(inner, &deref_if_copy(inner, "__val"), None, true, ctx, w);
                 }
                 w.dedent();
                 w.line("}");
             }
-            _ if tail.is_some() => tail::write(&field.ty, tail.unwrap(), &accessor, w),
-            _ => emit_write_expr(&field.ty, &accessor, None, false, w),
+            _ if tail.is_some() => tail::write(&field.ty, tail.unwrap(), &accessor, ctx, w),
+            _ => emit_write_expr(&field.ty, &accessor, None, false, ctx, w),
         }
     }
 }
@@ -363,9 +374,10 @@ pub(crate) fn emit_write_expr(
     accessor: &str,
     vn: Option<&ResolvedSchema>,
     is_ref: bool,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
-    let info = type_info(ty);
+    let info = ctx.type_info(ty);
     match ty {
         ResolvedTypeRef::Scalar(id) if is_primitive(&id.name) => {
             w.line(&format!("{}(__buf, {accessor});", info.write_fn));
@@ -405,7 +417,7 @@ pub(crate) fn emit_write_expr(
         ResolvedTypeRef::Union(id) => {
             // union writers are always fallible: a discriminant too wide for
             // this version's width is a genuine encode error.
-            let extra = if is_union_write_intern_infected(id) {
+            let extra = if ctx.union_write_uses_intern(id) {
                 ", __interner"
             } else {
                 ""
@@ -427,12 +439,12 @@ pub(crate) fn emit_write_expr(
         }
 
         ResolvedTypeRef::Scalar(id) => {
-            let q = if is_constraint_infected(&id.name) {
+            let q = if ctx.fallible_encode(&id.name) {
                 "?"
             } else {
                 ""
             };
-            let extra = if is_intern_infected(id) {
+            let extra = if ctx.record_uses_intern(id) {
                 ", __interner"
             } else {
                 ""
@@ -454,7 +466,7 @@ pub(crate) fn emit_write_expr(
             w.line(&format!("write_array_len(__buf, {accessor}.len());"));
             w.line(&format!("for __item in {accessor}.iter() {{"));
             w.indent();
-            emit_write_expr(inner, &deref_if_copy(inner, "__item"), vn, true, w);
+            emit_write_expr(inner, &deref_if_copy(inner, "__item"), vn, true, ctx, w);
             w.dedent();
             w.line("}");
         }
@@ -471,7 +483,7 @@ pub(crate) fn emit_write_expr(
             }
             w.line(&format!("for __item in {accessor}.iter() {{"));
             w.indent();
-            emit_write_expr(inner, &deref_if_copy(inner, "__item"), vn, true, w);
+            emit_write_expr(inner, &deref_if_copy(inner, "__item"), vn, true, ctx, w);
             w.dedent();
             w.line("}");
         }
@@ -496,8 +508,8 @@ pub(crate) fn emit_write_expr(
             w.line(&format!("write_array_len(__buf, {accessor}.len());"));
             w.line(&format!("for (__k, __v) in {accessor}.iter() {{"));
             w.indent();
-            emit_write_expr(k_ty, &deref_if_copy(k_ty, "__k"), vn, true, w);
-            emit_write_expr(v_ty, &deref_if_copy(v_ty, "__v"), vn, true, w);
+            emit_write_expr(k_ty, &deref_if_copy(k_ty, "__k"), vn, true, ctx, w);
+            emit_write_expr(v_ty, &deref_if_copy(v_ty, "__v"), vn, true, ctx, w);
             w.dedent();
             w.line("}");
         }
@@ -508,15 +520,15 @@ pub(crate) fn emit_write_expr(
             ));
             w.line(&format!("for (__k, __v) in {accessor}.inner.iter() {{"));
             w.indent();
-            emit_write_expr(k_ty, &deref_if_copy(k_ty, "__k"), vn, true, w);
-            emit_write_expr(v_ty, &deref_if_copy(v_ty, "__v"), vn, true, w);
+            emit_write_expr(k_ty, &deref_if_copy(k_ty, "__k"), vn, true, ctx, w);
+            emit_write_expr(v_ty, &deref_if_copy(v_ty, "__v"), vn, true, ctx, w);
             w.dedent();
             w.line("}");
         }
 
         ResolvedTypeRef::Tuple(elements) => {
             for (i, elem) in elements.iter().enumerate() {
-                emit_write_expr(elem, &format!("{accessor}.{i}"), vn, false, w);
+                emit_write_expr(elem, &format!("{accessor}.{i}"), vn, false, ctx, w);
             }
         }
 
@@ -536,7 +548,7 @@ pub(crate) fn emit_write_expr(
             w.line("Some(__val) => {");
             w.indent();
             w.line("write_u8(__buf, 1);");
-            emit_write_expr(inner, &deref_if_copy(inner, "__val"), vn, true, w);
+            emit_write_expr(inner, &deref_if_copy(inner, "__val"), vn, true, ctx, w);
             w.dedent();
             w.line("}");
             w.line("None => write_u8(__buf, 0),");
@@ -555,12 +567,12 @@ pub(crate) fn emit_write_expr(
             };
             let derefed = deref_if_copy(inner, &boxed_ref);
             let now_a_value = derefed != boxed_ref;
-            emit_write_expr(inner, &derefed, vn, !now_a_value, w);
+            emit_write_expr(inner, &derefed, vn, !now_a_value, ctx, w);
         }
 
         // transparent on the wire, constraint check is emitted separately by the caller
         ResolvedTypeRef::Constrained { inner, .. } => {
-            emit_write_expr(inner, accessor, vn, is_ref, w)
+            emit_write_expr(inner, accessor, vn, is_ref, ctx, w)
         }
 
         // accessor is always already &str here, no dereffing needed regardless of is_ref
@@ -574,7 +586,7 @@ pub(crate) fn emit_write_expr(
             alias, root_name, ..
         } => {
             let qualified = format!("{}::{root_name}", alias.to_snake_case());
-            let q = if is_constraint_infected(&qualified) {
+            let q = if ctx.fallible_encode(&qualified) {
                 "?"
             } else {
                 ""
@@ -594,11 +606,12 @@ fn emit_encode_vn_fn(
     lt: &str,
     prefix: &str,
     tail: Option<Tail>,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let name = &schema.name_hint;
     let v = vl.version;
-    let fallible = is_constraint_infected(name);
+    let fallible = ctx.fallible_encode(name);
     let ret = if fallible { " -> PojocResult<()>" } else { "" };
     // per-version check, not is_intern_infected(name) — this version's wire
     // format shouldn't gain an intern table just because a later version added one
@@ -660,11 +673,11 @@ fn emit_encode_vn_fn(
 
     for (index, fl) in ordered.iter().enumerate() {
         if let Some(tail) = tail.filter(|_| index + 1 == ordered.len()) {
-            emit_tail_field_write(schema, fl, tail, w);
+            emit_tail_field_write(schema, fl, tail, ctx, w);
         } else if let ResolvedTypeRef::Optional(inner_src) = &fl.source_ty {
-            emit_vn_optional_body(schema, fl, inner_src, w);
+            emit_vn_optional_body(schema, fl, inner_src, ctx, w);
         } else {
-            emit_vn_nonoptional_field(schema, fl, w);
+            emit_vn_nonoptional_field(schema, fl, ctx, w);
         }
     }
 
@@ -687,6 +700,7 @@ fn emit_tail_field_write(
     schema: &ResolvedSchema,
     field: &FieldLineage,
     kind: Tail,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let target = match &field.mapping {
@@ -701,13 +715,14 @@ fn emit_tail_field_write(
                 .find(|f| f.name == *target_name)
         }
     };
-    emit_versioned_tail_write(&field.source_ty, target, kind, w);
+    emit_versioned_tail_write(&field.source_ty, target, kind, ctx, w);
 }
 
 fn emit_versioned_tail_write(
     source: &ResolvedTypeRef,
     target: Option<&FieldIR>,
     kind: Tail,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let optional = matches!(source, ResolvedTypeRef::Optional(_));
@@ -749,13 +764,13 @@ fn emit_versioned_tail_write(
                 w.indent();
                 w.line(&format!(
                     "(|| -> PojocResult<_> {{ Ok({}) }})()",
-                    super::decode::emit_read_expr(tail_value_type(source))
+                    super::decode::emit_read_expr(tail_value_type(source), ctx)
                 ));
                 w.dedent();
                 w.line("};");
                 w.line("if let Ok(__items) = __value {");
                 w.indent();
-                tail::write(source, kind, "__items", w);
+                tail::write(source, kind, "__items", ctx, w);
                 w.dedent();
                 w.line("} else {");
                 w.indent();
@@ -779,7 +794,7 @@ fn emit_versioned_tail_write(
         w.indent();
     }
     let value = if target_optional { "__item" } else { value };
-    emit_tail_write_value(source, &target.ty, kind, value, w);
+    emit_tail_write_value(source, &target.ty, kind, value, ctx, w);
     if target_optional {
         w.dedent();
         if !optional && tail::empty_size(kind) != 0 {
@@ -859,6 +874,7 @@ fn emit_vn_optional_body(
     schema: &ResolvedSchema,
     fl: &FieldLineage,
     inner_src: &ResolvedTypeRef,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     match &fl.mapping {
@@ -874,7 +890,7 @@ fn emit_vn_optional_body(
                 .unwrap()
                 .lazy;
             if target_is_lazy {
-                emit_lazy_encode(target_name, &fl.source_ty, schema, w);
+                emit_lazy_encode(target_name, &fl.source_ty, schema, ctx, w);
             } else {
                 w.line(&format!("if let Some(__val) = &__value.{target_name} {{"));
                 w.indent();
@@ -883,6 +899,7 @@ fn emit_vn_optional_body(
                     &deref_if_copy(inner_src, "__val"),
                     Some(schema),
                     true,
+                    ctx,
                     w,
                 );
                 w.dedent();
@@ -914,6 +931,7 @@ fn emit_vn_optional_body(
                             t_inner,
                             &deref_if_copy(t_inner, "__val"),
                             true,
+                            ctx,
                             w,
                         );
                         w.dedent();
@@ -926,6 +944,7 @@ fn emit_vn_optional_body(
                             t_inner,
                             &format!("__value.{target_name}"),
                             false,
+                            ctx,
                             w,
                         );
                     }
@@ -937,6 +956,7 @@ fn emit_vn_optional_body(
                             &deref_if_copy(inner_src, "__val"),
                             Some(schema),
                             true,
+                            ctx,
                             w,
                         );
                         w.dedent();
@@ -948,7 +968,12 @@ fn emit_vn_optional_body(
     }
 }
 
-fn emit_vn_nonoptional_field(schema: &ResolvedSchema, fl: &FieldLineage, w: &mut CodeWriter) {
+fn emit_vn_nonoptional_field(
+    schema: &ResolvedSchema,
+    fl: &FieldLineage,
+    ctx: &CodegenContext,
+    w: &mut CodeWriter,
+) {
     match &fl.mapping {
         FieldMapping::Discard => {
             emit_vn_default_write(&fl.source_ty, schema, w);
@@ -963,13 +988,14 @@ fn emit_vn_nonoptional_field(schema: &ResolvedSchema, fl: &FieldLineage, w: &mut
                 .find(|f| f.name == *target_name)
                 .unwrap();
             if target_field.lazy {
-                emit_lazy_encode(target_name, &fl.source_ty, schema, w);
+                emit_lazy_encode(target_name, &fl.source_ty, schema, ctx, w);
             } else {
                 emit_write_expr(
                     &fl.source_ty,
                     &format!("__value.{target_name}"),
                     Some(schema),
                     false,
+                    ctx,
                     w,
                 );
             }
@@ -997,6 +1023,7 @@ fn emit_vn_nonoptional_field(schema: &ResolvedSchema, fl: &FieldLineage, w: &mut
                     to,
                     &format!("__value.{target_name}"),
                     false,
+                    ctx,
                     w,
                 );
             }
@@ -1009,6 +1036,7 @@ fn emit_record_version_write(
     source: &[FieldIR],
     target: &ResolvedType,
     tail: Option<Tail>,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let by_id: std::collections::HashMap<_, _> = target.fields.iter().map(|f| (f.id, f)).collect();
@@ -1048,7 +1076,7 @@ fn emit_record_version_write(
     for (index, field) in source.iter().enumerate() {
         let mode = tail.filter(|_| index + 1 == source.len());
         if let Some(mode) = mode {
-            emit_versioned_tail_write(&field.ty, by_id.get(&field.id).copied(), mode, w);
+            emit_versioned_tail_write(&field.ty, by_id.get(&field.id).copied(), mode, ctx, w);
             continue;
         }
         let source_optional = matches!(&field.ty, ResolvedTypeRef::Optional(_));
@@ -1067,7 +1095,7 @@ fn emit_record_version_write(
         };
         if dst.lazy {
             if dst.ty == field.ty {
-                emit_lazy_encode(&dst.name, &dst.ty, schema, w);
+                emit_lazy_encode(&dst.name, &dst.ty, schema, ctx, w);
             } else {
                 default(w);
             }
@@ -1088,7 +1116,15 @@ fn emit_record_version_write(
         } else {
             value.into()
         };
-        emit_vn_cast_value(schema, source_ty, target_ty, &accessor, target_optional, w);
+        emit_vn_cast_value(
+            schema,
+            source_ty,
+            target_ty,
+            &accessor,
+            target_optional,
+            ctx,
+            w,
+        );
         if target_optional {
             w.dedent();
             if !source_optional {
@@ -1107,15 +1143,16 @@ fn emit_tail_write_value(
     target: &ResolvedTypeRef,
     kind: Tail,
     value: &str,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     if let Tail::Strings(Some(n)) = kind
         && let ResolvedTypeRef::Map(_, _) = tail_value_type(target)
     {
         w.line(&format!("let __items: [&str; {n}] = std::array::from_fn(|index| {value}.get(&(index as i32)).copied().unwrap_or_default());"));
-        tail::write(source, kind, "__items", w);
+        tail::write(source, kind, "__items", ctx, w);
     } else {
-        tail::write(source, kind, value, w);
+        tail::write(source, kind, value, ctx, w);
     }
 }
 
@@ -1125,6 +1162,7 @@ fn emit_vn_cast_value(
     to: &ResolvedTypeRef,
     accessor: &str,
     is_ref: bool,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     use ResolvedTypeRef::*;
@@ -1133,7 +1171,7 @@ fn emit_vn_cast_value(
             let f_norm = normalize_type(&f.name);
             let t_norm = normalize_type(&t.name);
             if f_norm == t_norm || f_norm == "string" || t_norm == "string" {
-                emit_write_expr(from, accessor, Some(schema), is_ref, w);
+                emit_write_expr(from, accessor, Some(schema), is_ref, ctx, w);
             } else {
                 let f_info = type_info(from);
                 w.line(&format!(
@@ -1185,16 +1223,17 @@ fn emit_vn_cast_value(
         (FixedArray(elem_ty, f_n), Map(_, _)) => {
             w.line("{");
             w.indent();
-            w.line("let mut __written = 0usize;");
-            w.line(&format!("for (_, __v) in {accessor}.iter().take({f_n}) {{"));
+            w.line(&format!("for __i in 0i32..{f_n}i32 {{"));
             w.indent();
-            emit_write_expr(elem_ty, &deref_if_copy(elem_ty, "__v"), None, true, w);
-            w.line("__written += 1;");
+            w.line(&format!("if let Some(__v) = {accessor}.get(&__i) {{"));
+            w.indent();
+            emit_write_expr(elem_ty, &deref_if_copy(elem_ty, "__v"), None, true, ctx, w);
             w.dedent();
-            w.line("}");
-            w.line(&format!("for _ in __written..{f_n} {{"));
+            w.line("} else {");
             w.indent();
             emit_vn_default_write(elem_ty, schema, w);
+            w.dedent();
+            w.line("}");
             w.dedent();
             w.line("}");
             w.dedent();
@@ -1205,13 +1244,27 @@ fn emit_vn_cast_value(
             if f_n <= t_n {
                 w.line(&format!("for __item in {accessor}[..{f_n}].iter() {{"));
                 w.indent();
-                emit_write_expr(elem_ty, &deref_if_copy(elem_ty, "__item"), None, true, w);
+                emit_write_expr(
+                    elem_ty,
+                    &deref_if_copy(elem_ty, "__item"),
+                    None,
+                    true,
+                    ctx,
+                    w,
+                );
                 w.dedent();
                 w.line("}");
             } else {
                 w.line(&format!("for __item in {accessor}.iter() {{"));
                 w.indent();
-                emit_write_expr(elem_ty, &deref_if_copy(elem_ty, "__item"), None, true, w);
+                emit_write_expr(
+                    elem_ty,
+                    &deref_if_copy(elem_ty, "__item"),
+                    None,
+                    true,
+                    ctx,
+                    w,
+                );
                 w.dedent();
                 w.line("}");
                 w.line(&format!("for _ in {t_n}..{f_n} {{"));
@@ -1243,7 +1296,7 @@ fn emit_vn_cast_value(
         }
 
         (Array(_), DeltaArray(_)) => {
-            emit_write_expr(from, accessor, Some(schema), is_ref, w);
+            emit_write_expr(from, accessor, Some(schema), is_ref, ctx, w);
         }
 
         (DeltaArray(_), Array(_)) => {
@@ -1257,8 +1310,8 @@ fn emit_vn_cast_value(
                 "if let Some((__k, __v)) = {accessor}.inner.get(__i) {{"
             ));
             w.indent();
-            emit_write_expr(fk, &deref_if_copy(fk, "__k"), None, true, w);
-            emit_write_expr(fv, &deref_if_copy(fv, "__v"), None, true, w);
+            emit_write_expr(fk, &deref_if_copy(fk, "__k"), None, true, ctx, w);
+            emit_write_expr(fv, &deref_if_copy(fv, "__v"), None, true, ctx, w);
             w.dedent();
             w.line("} else {");
             w.indent();
@@ -1307,6 +1360,7 @@ fn emit_vn_cast_value(
                 t_inner,
                 &deref_if_copy(t_inner, "__val"),
                 true,
+                ctx,
                 w,
             );
             w.dedent();
@@ -1329,7 +1383,7 @@ fn emit_vn_cast_value(
             };
             let derefed = deref_if_copy(t_inner, &boxed_ref);
             let now_a_value = derefed != boxed_ref;
-            emit_vn_cast_value(schema, f_inner, t_inner, &derefed, !now_a_value, w);
+            emit_vn_cast_value(schema, f_inner, t_inner, &derefed, !now_a_value, ctx, w);
         }
 
         (from_ty, Boxed(t_inner)) if !matches!(from_ty, Boxed(_)) => {
@@ -1340,14 +1394,14 @@ fn emit_vn_cast_value(
             };
             let derefed = deref_if_copy(t_inner, &boxed_ref);
             let now_a_value = derefed != boxed_ref;
-            emit_vn_cast_value(schema, from_ty, t_inner, &derefed, !now_a_value, w);
+            emit_vn_cast_value(schema, from_ty, t_inner, &derefed, !now_a_value, ctx, w);
         }
 
         (Boxed(f_inner), to_ty) if !matches!(to_ty, Boxed(_)) => {
-            emit_vn_cast_value(schema, f_inner, to_ty, accessor, is_ref, w);
+            emit_vn_cast_value(schema, f_inner, to_ty, accessor, is_ref, ctx, w);
         }
 
-        _ => emit_write_expr(from, accessor, Some(schema), is_ref, w),
+        _ => emit_write_expr(from, accessor, Some(schema), is_ref, ctx, w),
     }
 }
 
@@ -1482,13 +1536,17 @@ fn emit_vn_default_write(ty: &ResolvedTypeRef, schema: &ResolvedSchema, w: &mut 
     }
 }
 
-fn emit_type_size_hints(schema: &ResolvedSchema, w: &mut CodeWriter) {
+fn emit_type_size_hints(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
     let latest = latest_by_name(&schema.types.types);
     let mut names: Vec<&String> = latest.keys().collect();
     names.sort();
     for name in names {
         let (_, resolved) = latest[name];
-        let lt = if is_infected(name) { "<'buf>" } else { "" };
+        let lt = if ctx.borrows_input(name) {
+            "<'buf>"
+        } else {
+            ""
+        };
         w.line("#[allow(dead_code)]");
         w.line(&format!(
             "fn size_hint_{}{lt}(__value: &{name}{lt}) -> usize {{",
@@ -1510,7 +1568,7 @@ fn emit_type_size_hints(schema: &ResolvedSchema, w: &mut CodeWriter) {
 }
 
 // mirrors emit_union_writers: one size hint per resolved union version.
-fn emit_union_size_hints(schema: &ResolvedSchema, w: &mut CodeWriter) {
+fn emit_union_size_hints(schema: &ResolvedSchema, ctx: &CodegenContext, w: &mut CodeWriter) {
     let latest_by_name = latest_by_name(&schema.unions.unions);
 
     let mut entries: Vec<(&TypeId, &ResolvedUnion)> = schema.unions.unions.iter().collect();
@@ -1522,7 +1580,11 @@ fn emit_union_size_hints(schema: &ResolvedSchema, w: &mut CodeWriter) {
         let (_, latest) = latest_by_name[name];
         let width = resolved.discriminant_width();
         let max_value = width_max_value(width);
-        let lt = if is_infected(name) { "<'buf>" } else { "" };
+        let lt = if ctx.borrows_input(name) {
+            "<'buf>"
+        } else {
+            ""
+        };
         let fn_name = format!("size_hint_{}_v{}", name.to_snake_case(), id.version);
         w.line("#[allow(dead_code)]");
         w.line(&format!(
@@ -2056,7 +2118,7 @@ fn emit_vn_cast_size_hint(
             ));
         }
         (FixedArray(elem, n), Map(_, _)) => {
-            // mirrors encode_vN: writes exactly N values, so size walks the same window.
+            // mirrors encode_vN: writes keys 0..N in index order, filling gaps with defaults.
             if let WireSize::Fixed(s) = type_info(elem).wire_size {
                 if *n == 1 {
                     w.line(&format!("size += {s};"));
@@ -2066,16 +2128,17 @@ fn emit_vn_cast_size_hint(
                     w.line(&format!("size += {n} * {s};"));
                 }
             } else {
-                w.line("let mut __written = 0usize;");
-                w.line(&format!("for (_, __v) in {accessor}.iter().take({n}) {{"));
+                w.line(&format!("for __i in 0i32..{n}i32 {{"));
+                w.indent();
+                w.line(&format!("if let Some(__v) = {accessor}.get(&__i) {{"));
                 w.indent();
                 emit_size_expr(elem, "__v", true, w, schema);
-                w.line("__written += 1;");
                 w.dedent();
-                w.line("}");
-                w.line(&format!("for _ in __written..{n} {{"));
+                w.line("} else {");
                 w.indent();
                 emit_default_size(schema, elem, w);
+                w.dedent();
+                w.line("}");
                 w.dedent();
                 w.line("}");
             }
@@ -2200,6 +2263,7 @@ fn emit_lazy_encode(
     field_name: &str,
     wire_ty: &ResolvedTypeRef,
     schema: &ResolvedSchema,
+    ctx: &CodegenContext,
     w: &mut CodeWriter,
 ) {
     let is_optional = matches!(wire_ty, ResolvedTypeRef::Optional(_));
@@ -2231,7 +2295,14 @@ fn emit_lazy_encode(
             ResolvedTypeRef::FixedDeltaArray(_, _) => {
                 w.line("write_fixed_delta_array(__buf, __inner);")
             }
-            _ => emit_write_expr(inner_ty, &deref_if_copy(inner_ty, "__inner"), None, true, w),
+            _ => emit_write_expr(
+                inner_ty,
+                &deref_if_copy(inner_ty, "__inner"),
+                None,
+                true,
+                ctx,
+                w,
+            ),
         }
         w.dedent();
         w.line("}");
@@ -2245,7 +2316,14 @@ fn emit_lazy_encode(
             ResolvedTypeRef::FixedDeltaArray(_, _) => {
                 w.line("write_fixed_delta_array(__buf, &**__val);")
             }
-            _ => emit_write_expr(inner_ty, &deref_if_copy(inner_ty, "__val"), None, true, w),
+            _ => emit_write_expr(
+                inner_ty,
+                &deref_if_copy(inner_ty, "__val"),
+                None,
+                true,
+                ctx,
+                w,
+            ),
         }
         w.dedent();
         w.line("}");

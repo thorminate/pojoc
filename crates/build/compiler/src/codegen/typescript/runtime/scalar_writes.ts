@@ -160,6 +160,5 @@ export {
   writeBool,
   writeVarint32Value,
   writeVarint64Value,
-  writeNewIntern,
   writeIntern,
 };

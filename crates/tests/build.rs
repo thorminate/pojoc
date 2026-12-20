@@ -1,10 +1,8 @@
-use bebop_tools as bebop;
 use pojoc_build::codegen::generate;
 use pojoc_build::schema::ImportOrchestrator;
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::process::Command;
 
 fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
@@ -31,6 +29,15 @@ fn main() {
             .unwrap_or_else(|e| panic!("failed to write {stem}.rs\n{e}"));
     }
 
+    #[cfg(feature = "compare-benches")]
+    compile_comparison_schemas(&out_dir);
+}
+
+#[cfg(feature = "compare-benches")]
+fn compile_comparison_schemas(out_dir: &std::path::Path) {
+    use bebop_tools as bebop;
+    use std::process::Command;
+
     prost_build::compile_protos(
         &["schemas/player.proto", "schemas/intern_bench.proto"],
         &["schemas/"],
@@ -40,7 +47,7 @@ fn main() {
     capnpc::CompilerCommand::new()
         .file("schemas/player.capnp")
         .file("schemas/intern_bench.capnp")
-        .output_path(&out_dir)
+        .output_path(out_dir)
         .run()
         .expect("failed to compile capnp schema");
 

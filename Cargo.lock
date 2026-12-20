@@ -1610,6 +1610,7 @@ version = "0.9.0"
 dependencies = [
  "clap",
  "glob",
+ "heck",
  "pojoc-build",
  "regex",
  "serde_json",
@@ -1622,7 +1623,6 @@ version = "0.9.0"
 dependencies = [
  "compact_str",
  "heck",
- "serde_json",
  "thiserror",
 ]
 
@@ -1632,7 +1632,7 @@ version = "0.9.0"
 dependencies = [
  "lsp-server",
  "lsp-types",
- "pojoc-build",
+ "pojoc-compiler",
  "serde_json",
  "url",
 ]

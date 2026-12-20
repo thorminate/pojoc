@@ -635,7 +635,6 @@ version = "0.9.0"
 dependencies = [
  "compact_str",
  "heck",
- "serde_json",
  "thiserror",
 ]
 

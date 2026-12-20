@@ -1,8 +1,9 @@
 use crate::PojocVec;
+use crate::decode::MAX_COLLECTION_ELEMENTS;
 use crate::error::Error;
 use crate::varint::{
-    read_varint32, read_varint64, skip_varint32, skip_varint64, varint_size, write_varint32,
-    write_varint64,
+    read_varint32, read_varint64, skip_varint32, skip_varint64, varint_size, varint64_size,
+    write_varint32, write_varint64,
 };
 
 #[inline]
@@ -65,11 +66,11 @@ macro_rules! impl_delta_unsigned32 {
             }
             #[inline]
             fn apply_delta(prev: Self, delta: i64) -> Self {
-                (prev as i64 + delta) as $t
+                (prev as i64).wrapping_add(delta) as $t
             }
             #[inline]
             fn first_encoded_size(value: Self) -> usize {
-                varint_size(value as u32 as usize)
+                varint64_size(value as u64)
             }
         }
     };
@@ -99,11 +100,11 @@ macro_rules! impl_delta_signed32 {
             }
             #[inline]
             fn apply_delta(prev: Self, delta: i64) -> Self {
-                (prev as i64 + delta) as $t
+                (prev as i64).wrapping_add(delta) as $t
             }
             #[inline]
             fn first_encoded_size(value: Self) -> usize {
-                varint_size(zigzag_encode(value as i64) as usize)
+                varint64_size(zigzag_encode(value as i64))
             }
         }
     };
@@ -135,7 +136,7 @@ impl DeltaElement for u64 {
     }
     #[inline]
     fn first_encoded_size(value: Self) -> usize {
-        varint_size(value as usize)
+        varint64_size(value)
     }
 }
 
@@ -162,13 +163,14 @@ impl DeltaElement for i64 {
     }
     #[inline]
     fn first_encoded_size(value: Self) -> usize {
-        varint_size(zigzag_encode(value) as usize)
+        varint64_size(zigzag_encode(value))
     }
 }
 
 #[inline]
 pub fn write_delta_array<T: DeltaElement>(out: &mut Vec<u8>, items: &[T]) {
-    write_varint32(out, items.len() as u32);
+    let len = u32::try_from(items.len()).expect("delta array length exceeds u32");
+    write_varint32(out, len);
     if items.is_empty() {
         return;
     }
@@ -186,7 +188,13 @@ pub fn read_delta_array<T: DeltaElement>(
     pos: &mut usize,
 ) -> Result<PojocVec<T>, Error> {
     let len = read_varint32(buf, pos)? as usize;
-    let mut out = PojocVec::with_capacity(len);
+    if len > MAX_COLLECTION_ELEMENTS {
+        return Err(Error::InvalidLength);
+    }
+    if len > buf.len().saturating_sub(*pos) {
+        return Err(Error::UnexpectedEof);
+    }
+    let mut out = PojocVec::with_capacity(len.min(4096));
     if len == 0 {
         return Ok(out);
     }
@@ -260,7 +268,7 @@ pub fn skip_fixed_delta_array<T: DeltaElement, const N: usize>(
 
 #[inline]
 fn signed_varint_size(delta: i64) -> usize {
-    varint_size(zigzag_encode(delta) as usize)
+    varint64_size(zigzag_encode(delta))
 }
 
 #[inline]

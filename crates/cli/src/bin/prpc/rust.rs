@@ -1,25 +1,16 @@
-use super::service::{Service, WORD_BOUNDARY};
+use super::service::Service;
+use heck::{ToSnakeCase, ToUpperCamelCase};
 use std::collections::HashSet;
 use std::fmt::Write;
-use std::sync::LazyLock;
 
 const KEYWORDS: &str = "as break const continue crate else enum extern false fn for if impl in let loop match mod move mut pub ref return self Self static struct super trait true type unsafe use where while async await dyn abstract become box do final gen macro override priv try typeof unsized virtual yield union macro_rules safe";
 
 fn snake(name: &str) -> String {
-    static ACRONYM: LazyLock<regex::Regex> =
-        LazyLock::new(|| regex::Regex::new(r"([A-Z])([A-Z][a-z])").unwrap());
-    let name = ACRONYM.replace_all(name, "${1}_${2}");
-    WORD_BOUNDARY
-        .replace_all(&name, "${1}_${2}")
-        .to_ascii_lowercase()
+    name.to_snake_case()
 }
 
 fn pascal(name: &str) -> String {
-    snake(name)
-        .split('_')
-        .filter(|word| !word.is_empty())
-        .map(|word| format!("{}{}", word[..1].to_ascii_uppercase(), &word[1..]))
-        .collect()
+    name.to_upper_camel_case()
 }
 
 fn identifier(name: &str) -> Result<String, String> {

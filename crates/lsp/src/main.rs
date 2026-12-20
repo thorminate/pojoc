@@ -5,9 +5,9 @@ use crate::completion::{SchemaIndex, completions_for_position};
 use crate::hover::hover_for_position;
 use lsp_server::*;
 use lsp_types::*;
-use pojoc_build::schema::analyzer::SchemaAnalyzer;
-use pojoc_build::schema::ir::ir_types::ResolvedSchema;
-use pojoc_build::schema::{
+use pojoc_compiler::schema::analyzer::SchemaAnalyzer;
+use pojoc_compiler::schema::ir::ir_types::ResolvedSchema;
+use pojoc_compiler::schema::{
     AnalysisError, ImportOrchestrator, IndexableError, Lexer, LineIndex, ParseError, Parser,
     Position as SchemaPosition, SchemaAst, SchemaError, SchemaWarning, Span,
 };
@@ -15,24 +15,22 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
+#[derive(Default)]
+struct DocumentState {
+    text: String,
+    index: SchemaIndex,
+    last_resolved: Option<ResolvedSchema>,
+}
+
 struct DocStore {
-    docs: HashMap<Uri, String>,
-    last_good_ast: HashMap<Uri, SchemaAst>,
-    last_resolved: HashMap<Uri, ResolvedSchema>,
-    import_versions: HashMap<Uri, HashMap<String, Vec<i128>>>,
+    docs: HashMap<Uri, DocumentState>,
 }
 
 impl DocStore {
     fn new() -> Self {
         Self {
             docs: HashMap::new(),
-            last_good_ast: HashMap::new(),
-            last_resolved: HashMap::new(),
-            import_versions: HashMap::new(),
         }
-    }
-    fn set(&mut self, uri: Uri, text: String) {
-        self.docs.insert(uri, text);
     }
 }
 
@@ -75,23 +73,13 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                             serde_json::from_value(req.params.clone()).ok()?;
                         let uri = &params.text_document_position.text_document.uri;
                         let pos = params.text_document_position.position;
-                        let text = store.docs.get(uri)?;
-                        let offset = position_to_offset(text, pos);
-
-                        let mut idx = store
-                            .last_good_ast
-                            .get(uri)
-                            .map(SchemaIndex::build)
-                            .unwrap_or_default();
-                        if let Some(versions) = store.import_versions.get(uri) {
-                            idx.import_versions = versions.clone();
-                        }
-
+                        let doc = store.docs.get(uri)?;
+                        let offset = position_to_offset(&doc.text, pos);
                         let schema_path = uri_to_path(uri);
                         Some(completions_for_position(
-                            text,
+                            &doc.text,
                             offset,
-                            &idx,
+                            &doc.index,
                             schema_path.as_deref(),
                         ))
                     })()
@@ -108,27 +96,24 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                             serde_json::from_value(req.params.clone()).ok()?;
                         let uri = &params.text_document_position_params.text_document.uri;
                         let pos = params.text_document_position_params.position;
-                        let text = store.docs.get(uri)?;
-                        let offset = position_to_offset(text, pos);
+                        let doc = store.docs.get(uri)?;
+                        let offset = position_to_offset(&doc.text, pos);
 
-                        let idx = store
-                            .last_good_ast
-                            .get(uri)
-                            .map(SchemaIndex::build)
-                            .unwrap_or_default();
-                        let resolved = store.last_resolved.get(uri);
-
-                        let (markdown, start, end) =
-                            hover_for_position(text, offset, &idx, resolved)?;
-                        let line_index = LineIndex::new(text);
+                        let (markdown, start, end) = hover_for_position(
+                            &doc.text,
+                            offset,
+                            &doc.index,
+                            doc.last_resolved.as_ref(),
+                        )?;
+                        let line_index = LineIndex::new(&doc.text);
                         Some(Hover {
                             contents: HoverContents::Markup(MarkupContent {
                                 kind: MarkupKind::Markdown,
                                 value: markdown,
                             }),
                             range: Some(Range {
-                                start: to_lsp_position(line_index.position(text, start)),
-                                end: to_lsp_position(line_index.position(text, end)),
+                                start: to_lsp_position(line_index.position(&doc.text, start)),
+                                end: to_lsp_position(line_index.position(&doc.text, end)),
                             }),
                         })
                     })();
@@ -138,6 +123,12 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
                         id: req.id,
                         response_result: Ok(result),
                     }))?;
+                } else {
+                    connection.sender.send(Message::Response(Response::new_err(
+                        req.id,
+                        ErrorCode::MethodNotFound as i32,
+                        format!("unhandled method: {}", req.method),
+                    )))?;
                 }
             }
             Message::Notification(notif) => match notif.method.as_str() {
@@ -249,7 +240,6 @@ fn to_lsp_position(pos: SchemaPosition) -> Position {
     }
 }
 
-#[allow(clippy::result_large_err)]
 fn parse_ast(source: &str) -> Result<SchemaAst, SchemaError> {
     let tokens = Lexer::new(source).tokenize()?;
     Parser::new(tokens)
@@ -257,13 +247,10 @@ fn parse_ast(source: &str) -> Result<SchemaAst, SchemaError> {
         .map_err(SchemaError::from)
 }
 
-#[allow(clippy::result_large_err)]
 fn analyze(
     ast: &SchemaAst,
     own_path: &Path,
-    store: &mut DocStore,
-    uri: &Uri,
-) -> Result<ResolvedSchema, SchemaError> {
+) -> Result<(ResolvedSchema, HashMap<String, Vec<i128>>), SchemaError> {
     let mut orchestrator = ImportOrchestrator::new();
     let imports = orchestrator.resolve_imports_for(ast, own_path)?;
 
@@ -275,14 +262,12 @@ fn analyze(
             (alias.clone(), versions)
         })
         .collect();
-    store.import_versions.insert(uri.clone(), import_versions);
 
     let mut ir = SchemaAnalyzer::new(ast, imports);
     ir.run()?;
-    Ok(ir.finish()?)
+    Ok((ir.finish()?, import_versions))
 }
 
-#[allow(clippy::result_large_err)]
 fn handle_text_update(
     store: &mut DocStore,
     uri: Uri,
@@ -290,16 +275,19 @@ fn handle_text_update(
     connection: &Connection,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let own_path = uri_to_path(&uri);
+    let doc = store.docs.entry(uri.clone()).or_default();
 
     let diagnostics = match parse_ast(&text) {
         Ok(ast) => {
-            let analysis_result: Result<ResolvedSchema, SchemaError> = match &own_path {
-                Some(p) => analyze(&ast, p, store, &uri),
+            let mut index = SchemaIndex::build(&ast);
+            let analysis_result = match &own_path {
+                Some(p) => analyze(&ast, p),
                 None if ast.imports.is_empty() => {
                     let mut ir = SchemaAnalyzer::new(&ast, HashMap::new());
                     ir.run()
                         .map_err(SchemaError::from)
                         .and_then(|_| ir.finish().map_err(SchemaError::from))
+                        .map(|resolved| (resolved, HashMap::new()))
                 }
                 None => Err(SchemaError::Analysis(AnalysisError::ImportNotFound {
                     path: "<unsaved document>".to_string(),
@@ -309,9 +297,10 @@ fn handle_text_update(
                     line: ast.line,
                 })),
             };
-            store.last_good_ast.insert(uri.clone(), ast);
             match analysis_result {
-                Ok(resolved) => {
+                Ok((resolved, import_versions)) => {
+                    index.import_versions = import_versions;
+                    doc.index = index;
                     let line_index = LineIndex::new(&text);
                     // this document's own warnings only, deliberately not
                     // warnings_recursive: an import's spans index a different
@@ -322,10 +311,12 @@ fn handle_text_update(
                         .iter()
                         .map(|w| warning_to_diagnostic(w, &text, &line_index))
                         .collect();
-                    store.last_resolved.insert(uri.clone(), resolved);
+                    doc.last_resolved = Some(resolved);
                     warnings
                 }
                 Err(err) => {
+                    index.import_versions = std::mem::take(&mut doc.index.import_versions);
+                    doc.index = index;
                     let line_index = LineIndex::new(&text);
                     vec![error_to_diagnostic(&err, &text, &line_index)]
                 }
@@ -336,7 +327,7 @@ fn handle_text_update(
             vec![error_to_diagnostic(&err, &text, &line_index)]
         }
     };
-    store.set(uri.clone(), text);
+    doc.text = text;
     publish_diagnostics(connection, uri, diagnostics)
 }
 

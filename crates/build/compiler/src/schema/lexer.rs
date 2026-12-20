@@ -407,7 +407,7 @@ impl Lexer {
                                 });
                             }
                         }
-                        '/' => self.read_doc_comment(),
+                        '/' if self.at_doc_comment() => self.read_doc_comment(),
                         c if c.is_alphabetic() || c == '_' => self.read_ident_or_keyword(),
                         c if c.is_ascii_digit() => self.read_number(),
                         c => {

@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use pojoc_compiler::{codegen, core::types::set_emit_serde, schema::ImportOrchestrator};
+use pojoc_compiler::{codegen, schema::ImportOrchestrator};
 use proc_macro::TokenStream;
 use quote::quote;
 use syn::{
@@ -94,9 +94,12 @@ fn expand(input: SchemaInput) -> syn::Result<proc_macro2::TokenStream> {
         })
         .collect::<syn::Result<Vec<_>>>()?;
 
-    let previous_serde = set_emit_serde(input.serde);
-    let code = codegen::generate(&resolved);
-    set_emit_serde(previous_serde);
+    let code = codegen::generate_with_options(
+        &resolved,
+        codegen::RustOptions {
+            emit_serde: input.serde,
+        },
+    );
     let items = code.parse::<proc_macro2::TokenStream>().map_err(|error| {
         syn::Error::new(span, format!("could not tokenize generated Rust: {error}"))
     })?;
