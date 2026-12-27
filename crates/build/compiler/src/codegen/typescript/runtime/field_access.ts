@@ -1,62 +1,57 @@
 import type { Cursor, ReadTable } from "./types.js";
 import { emptyTable, invalid, readTableOffsets, takeBytes } from "./wire.js";
 
-type FieldScan = {
+export type FieldScan = {
   r: Cursor;
   table: ReadTable;
   header: number;
   start: number;
 };
+type SkipField = (scan: FieldScan, index: number) => void;
+type ReadField = (scan: FieldScan, index: number) => unknown;
 
-function startFields(
+export function startFields(
   r: Cursor,
   table: ReadTable,
   bitmap: number,
   width: number,
 ): FieldScan {
-  const header = takeBytes(r, bitmap);
-  const start = takeBytes(r, width);
-  return { r, table, header, start };
+  return { r, table, header: takeBytes(r, bitmap), start: takeBytes(r, width) };
 }
 
-function hasField(r: Cursor, header: number, bit: number): boolean {
-  // startFields or the generated reader has already reserved the bitmap.
+export function hasField(r: Cursor, header: number, bit: number): boolean {
   return (r.data[header + (bit >> 3)]! & (1 << (bit & 7))) !== 0;
 }
 
-type SkipField = (scan: FieldScan, index: number) => void;
-type ReadField = (scan: FieldScan, index: number) => unknown;
-type FieldOffset = (index: number) => number;
-
-function seekField(
+export function seekField(
   scan: FieldScan,
   index: number,
   fixedCount: number,
-  offset: FieldOffset,
+  offsets: readonly number[],
   skip: SkipField,
 ): void {
-  const fixed = offset(index);
+  const fixed = offsets[index] ?? -1;
   if (fixed >= 0) scan.r.pos = scan.start + fixed;
   else for (let i = fixedCount; i < index; i++) skip(scan, i);
 }
 
-function cacheFields(
+export function cacheFields(
   read: (index: number) => unknown,
 ): (index: number) => unknown {
   const values: unknown[] = [];
-  return (index) => {
-    if (!Object.hasOwn(values, index)) values[index] = read(index);
-    return values[index];
-  };
+  return (index) =>
+    Object.hasOwn(values, index)
+      ? values[index]
+      : (values[index] = read(index));
 }
 
-function fieldView(
+export function fieldView(
   r: Cursor,
   intern: boolean,
   bitmap: number,
   width: number,
   fixedCount: number,
-  offset: FieldOffset,
+  offsets: readonly number[],
   skip: SkipField,
   read: ReadField,
 ): (index: number) => unknown {
@@ -71,19 +66,22 @@ function fieldView(
     if (!scan) {
       const start = r.pos;
       try {
-        const table = intern ? readTableOffsets(r) : emptyTable;
-        scan = startFields(r, table, bitmap, width);
+        scan = startFields(
+          r,
+          intern ? readTableOffsets(r) : emptyTable,
+          bitmap,
+          width,
+        );
         positions.push(r.pos);
       } catch (error) {
         r.pos = start;
         throw error;
       }
     }
-    const fixed = offset(index);
+    const fixed = offsets[index] ?? -1;
     const tailIndex = index - fixedCount;
     if (fixed >= 0) r.pos = scan.start + fixed;
     else {
-      // Initialization above seeded the first tail position.
       r.pos = positions[positions.length - 1]!;
       for (let i = positions.length - 1; i < tailIndex; i++) {
         skip(scan, i + fixedCount);
@@ -95,16 +93,8 @@ function fieldView(
     }
     const value = read(scan, index);
     if (fixed < 0 && tailIndex + 1 === positions.length) positions.push(r.pos);
-    // A view of just one field needs no array for cached values.
-    if (!Number.isNaN(lastIndex)) {
-      values ??= [];
-      values[lastIndex] = lastValue;
-    }
+    if (!Number.isNaN(lastIndex)) (values ??= [])[lastIndex] = lastValue;
     lastIndex = index;
-    lastValue = value;
-    return value;
+    return (lastValue = value);
   };
 }
-
-export type { FieldScan };
-export { cacheFields, fieldView, hasField, seekField, startFields };

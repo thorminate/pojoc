@@ -1,0 +1,8 @@
+schema PlayerSmallSeq {
+  version 1 {
+    fields {
+      id: varint32
+      name: string
+    }
+  }
+}

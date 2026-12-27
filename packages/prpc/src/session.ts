@@ -1,4 +1,6 @@
 import {
+  assertBodyLimit,
+  assertMasks,
   BODY_LIMIT,
   CALL,
   DEADLINE,
@@ -12,6 +14,7 @@ import {
   RESULT,
   RpcError,
   readCallId,
+  rpcError,
   writeFrame,
 } from "./wire.ts";
 
@@ -56,17 +59,8 @@ export function runClientSession(
   } = {},
 ): Promise<ClientSession> {
   const { bodyLimit = BODY_LIMIT, onEvent, onClose } = options;
-  if (!Number.isSafeInteger(bodyLimit) || bodyLimit < 1) {
-    throw new RangeError("Invalid pRPC body limit");
-  }
-  if (
-    offered.length < 2 ||
-    offered.length > 512 ||
-    offered.length % 2 ||
-    offered.some((mask) => !Number.isInteger(mask) || mask < 0 || mask > 255)
-  ) {
-    throw new RangeError("Invalid pRPC version masks");
-  }
+  assertBodyLimit(bodyLimit);
+  assertMasks(offered);
 
   const pending = new Map<number, Pending>();
   let versions: Uint8Array | undefined;
@@ -75,14 +69,14 @@ export function runClientSession(
   async function call(operation: number, encode: (version: number) => Uint8Array) {
     if (!versions || !transport.isOpen()) throw new RpcError("connection_closed");
     if (pending.size >= LIMIT) throw new RpcError("too_many_calls");
-    const requestVersion = versions[operation * 2];
+    const reqVer = versions[operation * 2];
     const version = versions[operation * 2 + 1];
-    if (!requestVersion || !version) throw new RpcError("unsupported_operation");
+    if (!reqVer || !version) throw new RpcError("unsupported_operation");
     let body: Uint8Array;
     try {
-      body = encode(requestVersion);
-    } catch (error) {
-      throw error instanceof RpcError ? error : new RpcError("invalid_request");
+      body = encode(reqVer);
+    } catch (e) {
+      throw rpcError(e, "invalid_request");
     }
     if (body.length > bodyLimit) throw new RpcError("body_too_large");
     if (nextId === 0xffff_ffff) throw new RpcError("call_ids_exhausted");
@@ -94,10 +88,10 @@ export function runClientSession(
         reject(new RpcError("request_timeout"));
       }, DEADLINE);
       pending.set(id, { resolve, reject, timer });
-      transport.send(message, (error) => {
+      transport.send(message, (e) => {
         pending.delete(id);
         clearTimeout(timer);
-        reject(error);
+        reject(e);
       });
     });
     return { bytes, version };
@@ -111,56 +105,41 @@ export function runClientSession(
 
     transport.listen({
       onOpen() {
-        transport.send(Uint8Array.of(HELLO, PROTOCOL_VERSION, ...offered), (error) => {
+        transport.send(Uint8Array.of(HELLO, PROTOCOL_VERSION, ...offered), (e) => {
           clearTimeout(handshake);
-          reject(error);
+          reject(e);
         });
       },
-      onError(error) {
-        reject(error);
-      },
+      onError: reject,
       onClose() {
         clearTimeout(handshake);
-        const error = new RpcError("connection_closed");
-        reject(error);
+        const err = new RpcError("connection_closed");
+        reject(err);
         for (const item of pending.values()) {
           clearTimeout(item.timer);
-          item.reject(error);
+          item.reject(err);
         }
         pending.clear();
         if (versions) onClose?.();
       },
       onMessage(bytes) {
-        if (bytes === null) {
-          transport.closeProtocolError();
-          return;
-        }
+        if (bytes === null) return transport.closeProtocolError();
         if (!versions) {
           if (
             bytes.length !== offered.length + 2 ||
             bytes[0] !== READY ||
             bytes[1] !== PROTOCOL_VERSION ||
-            bytes
-              .subarray(2)
-              .some((v, i) => v > 8 || (v !== 0 && !(offered[i] & (1 << (v - 1)))))
+            bytes.subarray(2).some((v, i) => v > 8 || (v !== 0 && !(offered[i] & (1 << (v - 1)))))
           ) {
-            transport.closeProtocolError();
-            return;
+            return transport.closeProtocolError();
           }
           versions = bytes.subarray(2);
           clearTimeout(handshake);
-          resolve({ call, close: () => transport.close() });
-          return;
+          return resolve({ call, close: () => transport.close() });
         }
         if (bytes[0] === EVENT) {
-          if (
-            !onEvent ||
-            transport.protocol() !== EVENT_PROTOCOL ||
-            bytes.length < 2 ||
-            bytes.length - 2 > bodyLimit
-          ) {
-            transport.closeProtocolError();
-            return;
+          if (!onEvent || transport.protocol() !== EVENT_PROTOCOL || bytes.length < 2 || bytes.length - 2 > bodyLimit) {
+            return transport.closeProtocolError();
           }
           try {
             onEvent(bytes[1], bytes.subarray(2));
@@ -170,31 +149,24 @@ export function runClientSession(
           return;
         }
         if (bytes.length < 2 || (bytes[0] !== RESULT && bytes[0] !== FAILURE)) {
-          transport.closeProtocolError();
-          return;
+          return transport.closeProtocolError();
         }
         let header;
         try {
           header = readCallId(bytes, 1);
         } catch {
-          transport.closeProtocolError();
-          return;
+          return transport.closeProtocolError();
         }
-        const { id, offset } = header;
-        if (id === 0 || bytes.length - offset > bodyLimit) {
-          transport.closeProtocolError();
-          return;
+        if (header.id === 0 || bytes.length - header.offset > bodyLimit) {
+          return transport.closeProtocolError();
         }
-        const item = pending.get(id);
-        if (!item) return; // A reply can arrive after its caller's deadline.
-        pending.delete(id);
+        const item = pending.get(header.id);
+        if (!item) return;
+        pending.delete(header.id);
         clearTimeout(item.timer);
-        const body = bytes.subarray(offset);
-        if (bytes[0] === FAILURE) {
-          item.reject(new RpcError(utf8.decode(body)));
-        } else {
-          item.resolve(body);
-        }
+        const body = bytes.subarray(header.offset);
+        if (bytes[0] === FAILURE) item.reject(new RpcError(utf8.decode(body)));
+        else item.resolve(body);
       },
     });
   });

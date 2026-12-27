@@ -1,0 +1,102 @@
+schema PlayerV6Compact {
+  version 1 {
+    enum Status {
+      Alive,
+      Dead,
+      Downed,
+      Disqualified,
+      Spectating,
+    }
+
+    enum Class {
+      Warrior,
+      Mage,
+      Assassin,
+      Necromancer,
+      Paladin,
+    }
+
+    enum Region {
+      North,
+      South,
+      East,
+      West,
+      Central,
+      Void,
+    }
+
+    bitset Perks {
+      DoubleJump,
+      __deprecated_IronClad,
+      Thievery,
+      Telekinesis,
+    }
+
+    bitset Flags {
+      IsBanned,
+      __deprecated_IsMuted,
+      IsVerified,
+      IsPremium,
+      IsStreamer,
+      IsDeveloper,
+    }
+
+    type Stats {
+      strength: i32?
+      agility: i32?
+      intelligence: i32?
+      endurance: i32?
+      charisma: i32?
+      resistance: f32?
+    }
+
+    type Vector3 {
+      x: f32?
+      y: f32?
+      z: f32?
+      w: f32?
+    }
+
+    type AABB {
+      min_x: f32?
+      min_y: f32?
+      max_x: f32?
+      max_y: f32?
+    }
+
+    type Transform {
+      position: Vector3?
+      bounds: AABB?
+    }
+
+    fields {
+      player_id: f64?
+      level: f32?
+      status: Status?
+      class: Class?
+      region: Region?
+      inventory: [intern string]?
+      callsign: string?
+      stats: Stats?
+      hotbar: [intern string]?
+      session_token: string(16)?
+      coordinates: (f32, f32)?
+      position: Vector3?
+      kill_death: (i32, i32)?
+      tags: [intern string]?
+      transform: Transform?
+      recent_zones: [intern string]?
+      velocity: (f32, f32, f32)?
+      status_code: string(8)?
+      is_nauseous: bool?
+      guild_tag: string(4)?
+      spawn_point: (f32, f32, f32)?
+      achievement_ids: [u32](delta)?
+      active_perks: Perks?
+      account_flags: Flags?
+      loadout: [(intern string, i32)]?
+      party_members: [u32](delta)?
+      last_position: (f32, f32, f32)?
+    }
+  }
+}

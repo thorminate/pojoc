@@ -611,7 +611,7 @@ checksum = "c938015719552d665fd0553b90d96cd7ff58e83e4c061ca99e6bb78865a72752"
 
 [[package]]
 name = "pojoc"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -623,7 +623,7 @@ dependencies = [
 
 [[package]]
 name = "pojoc-build"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "pojoc-compiler",
  "thiserror",
@@ -631,7 +631,7 @@ dependencies = [
 
 [[package]]
 name = "pojoc-compiler"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "compact_str",
  "heck",
@@ -640,7 +640,7 @@ dependencies = [
 
 [[package]]
 name = "pojoc-prpc"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bytes",
  "futures-util",

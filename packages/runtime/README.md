@@ -2,7 +2,8 @@
 
 The Pojoc CLI compiles a `.pojoc` schema into a TypeScript module with types
 and binary codecs. The `pojoc` npm package supplies shared wire primitives.
-Use the same release of the CLI and runtime.
+Use the same release of the CLI and runtime. Regenerate npm-backed codecs
+when upgrading the compiler. All profiles import from `pojoc`.
 
 ## Generate and use a codec
 
@@ -63,7 +64,7 @@ run the generation command from an npm script before type checking or bundling.
 3. `encode` writes the latest version. `decode` reads the version in the
    envelope, runs that version's reader, and returns the current type. The
    compiler emits those functions ahead of time. At runtime they call shared
-   operations such as varint and string decoding from the selected runtime entry point.
+   operations such as varint and string decoding.
 
 The [schema reference](../../docs/schema.md) covers TypeScript type mappings,
 defaults, and field access.
@@ -73,9 +74,9 @@ defaults, and field access.
 | Option | Effect |
 | --- | --- |
 | `--standalone` | Embed the selected runtime helpers so the generated module can run without the npm package. |
-| `--node` | Select `pojoc/v1/node` with 8-byte ASCII blocks for plain string reads and an unrolled writer for specialized varint-only encoders. |
-| `--bun` | Select `pojoc/v1/bun` with a varint32 reader tuned for short spans and an ASCII fast path for plain strings up to 12 bytes. |
-| Neither profile flag | Select the portable profile at `pojoc/v1` for browser and server builds. |
+| `--node` | Enable an unrolled writer for supported varint-only layouts on Node.js. |
+| `--bun` | Use a varint32 reader tuned for short spans and an ASCII fast path for plain strings up to 12 bytes. |
+| Neither profile flag | Use the portable profile for browser and server builds. |
 | `--compact` | Reduce output size by omitting dedicated seeks for historical layouts. Those seeks fall back to decoding. |
 
 Both engine profiles can also enable a specialized encoder for supported layouts.

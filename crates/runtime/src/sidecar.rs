@@ -7,25 +7,11 @@ const USAGE: &str = "Usage: <binary> serve --stdio";
 pub trait Codec {
     const JSON: bool = false;
 
-    fn serve(
-        input: &mut impl BufRead,
-        output: &mut impl Write,
-        max_payload_bytes: usize,
-    ) -> io::Result<()>;
-
-    fn encode_json(
-        _input: &mut impl BufRead,
-        _output: &mut impl Write,
-        _max_payload_bytes: usize,
-    ) -> io::Result<()> {
+    fn serve(input: &mut impl BufRead, output: &mut impl Write, max: usize) -> io::Result<()>;
+    fn encode_json(_: &mut impl BufRead, _: &mut impl Write, _: usize) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
-
-    fn decode_json(
-        _input: &mut impl BufRead,
-        _output: &mut impl Write,
-        _max_payload_bytes: usize,
-    ) -> io::Result<()> {
+    fn decode_json(_: &mut impl BufRead, _: &mut impl Write, _: usize) -> io::Result<()> {
         Err(io::ErrorKind::Unsupported.into())
     }
 }
@@ -49,7 +35,6 @@ impl Mode {
 fn serve_stdio<C: Codec>(mode: Mode) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let output = io::stdout();
-
     #[cfg(any(unix, windows))]
     {
         use std::io::IsTerminal;
@@ -57,20 +42,16 @@ fn serve_stdio<C: Codec>(mode: Mode) -> io::Result<()> {
         use std::os::fd::AsFd;
         #[cfg(windows)]
         use std::os::windows::io::AsHandle;
-
-        // Avoid splitting a binary reply on embedded newlines.
         if !output.is_terminal() {
             #[cfg(unix)]
             let handle = output.as_fd().try_clone_to_owned();
             #[cfg(windows)]
             let handle = output.as_handle().try_clone_to_owned();
-            if let Ok(handle) = handle {
-                let mut output = std::fs::File::from(handle);
-                return mode.run::<C>(&mut input, &mut output);
+            if let Ok(h) = handle {
+                return mode.run::<C>(&mut input, &mut std::fs::File::from(h));
             }
         }
     }
-
     mode.run::<C>(&mut input, &mut output.lock())
 }
 
@@ -78,14 +59,14 @@ pub fn main<C: Codec>() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let suffix = if C::JSON { " [encode|decode]" } else { "" };
     let mode = match args.as_slice() {
-        [help] if help == "--help" || help == "-h" => {
+        [h] if h == "--help" || h == "-h" => {
             println!("{USAGE}{suffix}");
             return ExitCode::SUCCESS;
         }
-        [serve, stdio, options @ ..] if serve == "serve" && stdio == "--stdio" => match options {
+        [s, o, rest @ ..] if s == "serve" && o == "--stdio" => match rest {
             [] => Some(Mode::RoundTrip),
-            [mode] if C::JSON && mode == "encode" => Some(Mode::Encode),
-            [mode] if C::JSON && mode == "decode" => Some(Mode::Decode),
+            [m] if C::JSON && m == "encode" => Some(Mode::Encode),
+            [m] if C::JSON && m == "decode" => Some(Mode::Decode),
             _ => None,
         },
         _ => None,
@@ -110,12 +91,12 @@ pub mod json {
 
     const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
 
-    fn invalid_data(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    fn invalid(err: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, err)
     }
 
     pub fn from_value<'de, T: Deserialize<'de>>(value: &'de Value) -> io::Result<T> {
-        T::deserialize(value).map_err(invalid_data)
+        T::deserialize(value).map_err(invalid)
     }
 
     pub fn encode(
@@ -125,25 +106,21 @@ pub mod json {
         open_envelope: for<'a> fn(&'a [u8], &mut usize) -> PojocResult<Envelope<'a>>,
         mut transcode: impl FnMut(&Value, &mut Vec<u8>) -> io::Result<()>,
     ) -> io::Result<()> {
-        let mut record = Vec::new();
-        let mut envelope = Vec::new();
+        let (mut record, mut envelope) = (Vec::new(), Vec::new());
         loop {
             record.clear();
-            let mut limited = (&mut *input).take((MAX_JSON_BYTES + 1) as u64);
-            if limited.read_until(b'\n', &mut record)? == 0 {
+            if (&mut *input).take((MAX_JSON_BYTES + 1) as u64).read_until(b'\n', &mut record)? == 0 {
                 return Ok(());
             }
             let line = record.strip_suffix(b"\n").unwrap_or(&record);
             if line.len() > MAX_JSON_BYTES {
-                return Err(invalid_data("JSON record exceeds limit"));
+                return Err(invalid("JSON record exceeds limit"));
             }
-            // Borrow strings from a parsed record, including strings with JSON escapes.
-            let value = serde_json::from_slice(line).map_err(invalid_data)?;
+            let value = serde_json::from_slice(line).map_err(invalid)?;
             envelope.clear();
             transcode(&value, &mut envelope)?;
-            let frame = open_envelope(&envelope, &mut 0).map_err(codec_error)?;
-            if frame.payload.len() > max_payload_bytes {
-                return Err(invalid_data("envelope payload exceeds limit"));
+            if open_envelope(&envelope, &mut 0).map_err(codec_error)?.payload.len() > max_payload_bytes {
+                return Err(invalid("envelope payload exceeds limit"));
             }
             output.write_all(&envelope)?;
             output.flush()?;
@@ -157,15 +134,11 @@ pub mod json {
 
     impl<'a, W: Write> Lines<'a, W> {
         pub fn new(output: &'a mut W) -> Self {
-            Self {
-                output,
-                record: Vec::new(),
-            }
+            Self { output, record: Vec::new() }
         }
-
         pub fn write(&mut self, value: &impl Serialize) -> io::Result<()> {
             self.record.clear();
-            serde_json::to_writer(&mut self.record, value).map_err(invalid_data)?;
+            serde_json::to_writer(&mut self.record, value).map_err(invalid)?;
             self.record.push(b'\n');
             self.output.write_all(&self.record)?;
             self.output.flush()
@@ -179,45 +152,27 @@ macro_rules! stdio_sidecar {
     ($codec:ident $(, $mode:ident)?) => {
         fn main() -> ::std::process::ExitCode {
             struct Codec;
-
             impl $crate::sidecar::Codec for Codec {
-                fn serve(
-                    input: &mut impl ::std::io::BufRead,
-                    output: &mut impl ::std::io::Write,
-                    max_payload_bytes: usize,
-                ) -> ::std::io::Result<()> {
-                    $codec::serve(input, output, max_payload_bytes)
+                fn serve(input: &mut impl ::std::io::BufRead, output: &mut impl ::std::io::Write, max: usize) -> ::std::io::Result<()> {
+                    $codec::serve(input, output, max)
                 }
-
                 $($crate::stdio_sidecar!(@mode $codec, $mode);)?
             }
-
             $crate::sidecar::main::<Codec>()
         }
     };
     (@mode $codec:ident, json) => {
         const JSON: bool = true;
-
-        fn encode_json(
-            input: &mut impl ::std::io::BufRead,
-            output: &mut impl ::std::io::Write,
-            max_payload_bytes: usize,
-        ) -> ::std::io::Result<()> {
+        fn encode_json(input: &mut impl ::std::io::BufRead, output: &mut impl ::std::io::Write, max: usize) -> ::std::io::Result<()> {
             let latest = *$codec::supported_versions().last().unwrap();
-            $crate::sidecar::json::encode(input, output, max_payload_bytes, $codec::open_envelope, |json, envelope| {
+            $crate::sidecar::json::encode(input, output, max, $codec::open_envelope, |json, env| {
                 let value = $crate::sidecar::json::from_value(json)?;
-                $codec::encode_for_version(envelope, &value, latest)
-                    .map_err($crate::stream::codec_error)
+                $codec::encode_for_version(env, &value, latest).map_err($crate::stream::codec_error)
             })
         }
-
-        fn decode_json(
-            input: &mut impl ::std::io::BufRead,
-            output: &mut impl ::std::io::Write,
-            max_payload_bytes: usize,
-        ) -> ::std::io::Result<()> {
+        fn decode_json(input: &mut impl ::std::io::BufRead, output: &mut impl ::std::io::Write, max: usize) -> ::std::io::Result<()> {
             let mut lines = $crate::sidecar::json::Lines::new(output);
-            $codec::serve_decode(input, max_payload_bytes, |value| lines.write(&value))
+            $codec::serve_decode(input, max, |value| lines.write(&value))
         }
     };
 }

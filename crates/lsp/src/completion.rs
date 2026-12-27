@@ -1,414 +1,242 @@
-use lsp_types::*;
+use lsp_types::{CompletionItemKind as K, *};
 use pojoc_compiler::core::types::{is_delta_eligible_str, is_primitive, normalize_type};
 use pojoc_compiler::schema::ast::*;
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::path::Path;
+use std::{fs, path::Path};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeclKind {
+    Type,
+    Enum,
+    Union,
+    Bitset,
+}
 
 #[derive(Default)]
 pub struct SchemaIndex {
-    pub type_names: HashSet<String>,
-    pub enum_names: HashSet<String>,
-    pub union_names: HashSet<String>,
-    pub bitset_names: HashSet<String>,
+    pub(crate) decls: HashMap<String, DeclKind>,
     pub declared_versions: HashMap<String, Vec<i128>>,
-    pub enum_variants: HashMap<String, Vec<String>>,
-    pub bitset_variants: HashMap<String, Vec<String>>,
-    pub union_variants: HashMap<String, Vec<String>>,
-    pub enum_variants_at_version: HashMap<(String, i128), Vec<String>>,
-    pub bitset_variants_at_version: HashMap<(String, i128), Vec<String>>,
-    pub union_variants_at_version: HashMap<(String, i128), Vec<String>>,
-    pub fields_before_version: HashMap<i128, Vec<String>>,
-    pub type_fields_before_version: HashMap<(String, i128), Vec<String>>,
+    pub variants: HashMap<String, Vec<String>>,
+    pub variants_at_version: HashMap<(String, i128), Vec<String>>,
+    pub fields_before: HashMap<(Option<String>, i128), Vec<String>>,
     pub import_aliases: HashSet<String>,
     pub import_versions: HashMap<String, Vec<i128>>,
     pub generic_params: HashMap<String, Vec<String>>,
     pub schema_doc: Vec<String>,
-    pub type_docs: HashMap<String, Vec<String>>,
-    pub enum_docs: HashMap<String, Vec<String>>,
-    pub union_docs: HashMap<String, Vec<String>>,
-    pub bitset_docs: HashMap<String, Vec<String>>,
+    pub decl_docs: HashMap<String, Vec<String>>,
     pub field_docs: HashMap<(Option<String>, String), Vec<String>>,
     pub variant_docs: HashMap<(String, String), Vec<String>>,
-    // populated even for un-instantiated generic templates, which have no resolved TypeId of their own; hover falls back to this raw shape
     pub generic_field_asts: HashMap<String, Vec<(String, TypeAst, bool)>>,
 }
 
 impl SchemaIndex {
     pub fn build(ast: &SchemaAst) -> Self {
-        let mut idx = SchemaIndex {
+        let mut idx = Self {
             import_aliases: ast.imports.iter().map(|i| i.alias.clone()).collect(),
             schema_doc: ast.doc.clone(),
             ..Default::default()
         };
-        let mut running_fields: Vec<String> = Vec::new();
-        let mut type_running: HashMap<String, Vec<String>> = HashMap::new();
-
+        let (mut running, mut type_running) = (Vec::new(), HashMap::<String, Vec<String>>::new());
         for v in &ast.versions {
-            idx.fields_before_version
-                .insert(v.version, running_fields.clone());
-
+            idx.fields_before.insert((None, v.version), running.clone());
             for block in &v.blocks {
                 match block {
                     VersionBlockAst::TypeDef(t) => {
-                        idx.type_names.insert(t.name.clone());
-                        idx.declared_versions
-                            .entry(t.name.clone())
-                            .or_default()
-                            .push(v.version);
+                        idx.record_decl(&t.name, DeclKind::Type, v.version);
                         if !t.params.is_empty() {
                             idx.generic_params.insert(t.name.clone(), t.params.clone());
                         }
                         match &t.body {
                             TypeBody::Fields(f) => {
-                                idx.type_docs.insert(t.name.clone(), t.doc.clone());
-                                for fld in &f.fields {
-                                    idx.field_docs.insert(
-                                        (Some(t.name.clone()), fld.name.clone()),
-                                        fld.doc.clone(),
-                                    );
-                                }
-                                for c in &f.const_fields {
-                                    idx.field_docs.insert(
-                                        (Some(t.name.clone()), c.name.clone()),
-                                        c.doc.clone(),
-                                    );
-                                }
-                                idx.generic_field_asts.insert(
-                                    t.name.clone(),
-                                    f.fields
-                                        .iter()
-                                        .map(|fld| (fld.name.clone(), fld.ty.clone(), fld.lazy))
-                                        .collect(),
-                                );
-                                let names = field_names(f);
-                                type_running.insert(t.name.clone(), names);
+                                idx.decl_docs.insert(t.name.clone(), t.doc.clone());
+                                idx.record_field_docs(Some(&t.name), f);
+                                idx.generic_field_asts
+                                    .insert(t.name.clone(), f.fields.iter().map(|fl| (fl.name.clone(), fl.ty.clone(), fl.lazy)).collect());
+                                type_running.insert(t.name.clone(), field_names(f));
                             }
                             TypeBody::Diff(ops) => {
-                                if !t.doc.is_empty() {
-                                    idx.type_docs.insert(t.name.clone(), t.doc.clone());
-                                }
+                                idx.set_doc(&t.name, &t.doc);
                                 let entry = type_running.entry(t.name.clone()).or_default();
-                                idx.type_fields_before_version
-                                    .insert((t.name.clone(), v.version), entry.clone());
-                                apply_diff(entry, ops);
-                                apply_diff_docs(&mut idx, Some(&t.name), ops);
-                                let field_ast_entry =
-                                    idx.generic_field_asts.entry(t.name.clone()).or_default();
-                                apply_diff_to_field_asts(field_ast_entry, ops);
+                                idx.fields_before.insert((Some(t.name.clone()), v.version), entry.clone());
+                                idx.apply_diff(Some(&t.name), entry, ops);
+                                apply_diff_asts(idx.generic_field_asts.entry(t.name.clone()).or_default(), ops);
                             }
                         }
                     }
                     VersionBlockAst::EnumDef(e) => {
-                        idx.enum_names.insert(e.name().to_string());
-                        idx.declared_versions
-                            .entry(e.name().to_string())
-                            .or_default()
-                            .push(v.version);
-                        apply_enum(&mut idx, e);
+                        idx.record_decl(e.name(), DeclKind::Enum, v.version);
+                        match e {
+                            EnumDefAst::Definition { name, variants, doc, .. } => {
+                                idx.set_variants(name, doc, variants.iter().map(|x| (&x.name, &x.doc)))
+                            }
+                            EnumDefAst::Extension { name, ops, doc, .. } => {
+                                idx.set_doc(name, doc);
+                                for op in ops {
+                                    match op {
+                                        EnumVariantOpAst::Add { name: n, doc, .. } => idx.add_var(name, n, doc),
+                                        EnumVariantOpAst::Rename { from, to, .. } => idx.rename_var(name, from, to),
+                                    }
+                                }
+                            }
+                        }
                     }
                     VersionBlockAst::UnionDef(u) => {
-                        idx.union_names.insert(u.name().to_string());
-                        idx.declared_versions
-                            .entry(u.name().to_string())
-                            .or_default()
-                            .push(v.version);
-                        apply_union(&mut idx, u);
+                        idx.record_decl(u.name(), DeclKind::Union, v.version);
+                        match u {
+                            UnionDefAst::Definition { name, variants, doc, .. } => {
+                                idx.set_variants(name, doc, variants.iter().map(|x| (&x.name, &x.doc)))
+                            }
+                            UnionDefAst::Extension { name, ops, doc, .. } => {
+                                idx.set_doc(name, doc);
+                                for op in ops {
+                                    match op {
+                                        UnionVariantOpAst::Add { name: n, doc, .. } => idx.add_var(name, n, doc),
+                                        UnionVariantOpAst::Rename { from, to, .. } => idx.rename_var(name, from, to),
+                                    }
+                                }
+                            }
+                        }
                     }
                     VersionBlockAst::BitsetDef(b) => {
-                        idx.bitset_names.insert(b.name().to_string());
-                        idx.declared_versions
-                            .entry(b.name().to_string())
-                            .or_default()
-                            .push(v.version);
-                        apply_bitset(&mut idx, b);
+                        idx.record_decl(b.name(), DeclKind::Bitset, v.version);
+                        match b {
+                            BitsetDefAst::Definition { name, variants, doc, .. } => {
+                                idx.set_variants(name, doc, variants.iter().map(|x| (&x.name, &x.doc)))
+                            }
+                            BitsetDefAst::Extension { name, ops, doc, .. } => {
+                                idx.set_doc(name, doc);
+                                for op in ops {
+                                    match op {
+                                        BitsetOpAst::Add { name: n, doc, .. } => idx.add_var(name, n, doc),
+                                        BitsetOpAst::Remove { name: n, .. } => {
+                                            idx.variants.entry(name.clone()).or_default().retain(|x| x != n);
+                                            idx.variant_docs.remove(&(name.clone(), n.clone()));
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     VersionBlockAst::Fields(f) => {
-                        for fld in &f.fields {
-                            idx.field_docs
-                                .insert((None, fld.name.clone()), fld.doc.clone());
-                        }
-                        for c in &f.const_fields {
-                            idx.field_docs.insert((None, c.name.clone()), c.doc.clone());
-                        }
-                        running_fields = field_names(f);
+                        idx.record_field_docs(None, f);
+                        running = field_names(f);
                     }
-                    VersionBlockAst::Diff(ops) => {
-                        apply_diff(&mut running_fields, ops);
-                        apply_diff_docs(&mut idx, None, ops);
-                    }
+                    VersionBlockAst::Diff(ops) => idx.apply_diff(None, &mut running, ops),
                 }
             }
-
-            for (name, variants) in idx.enum_variants.clone() {
-                idx.enum_variants_at_version
-                    .insert((name, v.version), variants);
-            }
-            for (name, variants) in idx.bitset_variants.clone() {
-                idx.bitset_variants_at_version
-                    .insert((name, v.version), variants);
-            }
-            for (name, variants) in idx.union_variants.clone() {
-                idx.union_variants_at_version
-                    .insert((name, v.version), variants);
+            for (name, vars) in &idx.variants {
+                idx.variants_at_version.insert((name.clone(), v.version), vars.clone());
             }
         }
-
         idx
     }
 
-    pub fn all_type_like_names(&self) -> impl Iterator<Item = &str> {
-        self.type_names
-            .iter()
-            .map(String::as_str)
-            .chain(self.enum_names.iter().map(String::as_str))
-            .chain(self.union_names.iter().map(String::as_str))
-            .chain(self.bitset_names.iter().map(String::as_str))
+    fn record_decl(&mut self, name: &str, kind: DeclKind, ver: i128) {
+        self.decls.insert(name.into(), kind);
+        self.declared_versions.entry(name.into()).or_default().push(ver);
     }
-
-    pub fn type_like_names_at(&self, version: Option<i128>) -> Vec<&str> {
-        self.all_type_like_names()
-            .filter(|name| match version {
-                None => true,
-                Some(ver) => self
-                    .declared_versions
-                    .get(*name)
-                    .is_some_and(|vs| vs.iter().any(|&dv| dv <= ver)),
+    fn set_doc(&mut self, name: &str, doc: &[String]) {
+        if !doc.is_empty() {
+            self.decl_docs.insert(name.into(), doc.to_vec());
+        }
+    }
+    fn set_variants<'a>(&mut self, name: &str, doc: &[String], vars: impl Iterator<Item = (&'a String, &'a Vec<String>)>) {
+        self.decl_docs.insert(name.into(), doc.to_vec());
+        let names = vars
+            .map(|(vn, vd)| {
+                self.variant_docs.insert((name.into(), vn.clone()), vd.clone());
+                vn.clone()
             })
-            .collect()
+            .collect();
+        self.variants.insert(name.into(), names);
     }
-
-    pub fn versions_for(&self, name: &str) -> &[i128] {
-        self.declared_versions
-            .get(name)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+    fn add_var(&mut self, owner: &str, name: &str, doc: &[String]) {
+        self.variants.entry(owner.into()).or_default().push(name.into());
+        self.variant_docs.insert((owner.into(), name.into()), doc.to_vec());
+    }
+    fn rename_var(&mut self, owner: &str, from: &str, to: &str) {
+        if let Some(s) = self.variants.entry(owner.into()).or_default().iter_mut().find(|v| *v == from) {
+            *s = to.into();
+        }
+        if let Some(d) = self.variant_docs.remove(&(owner.into(), from.into())) {
+            self.variant_docs.insert((owner.into(), to.into()), d);
+        }
+    }
+    fn record_field_docs(&mut self, owner: Option<&str>, f: &FieldsAst) {
+        let o = owner.map(str::to_string);
+        for (n, d) in f.fields.iter().map(|x| (&x.name, &x.doc)).chain(f.const_fields.iter().map(|x| (&x.name, &x.doc))) {
+            self.field_docs.insert((o.clone(), n.clone()), d.clone());
+        }
+    }
+    fn apply_diff(&mut self, owner: Option<&str>, fields: &mut Vec<String>, ops: &[DiffAst]) {
+        let key = |n: &str| (owner.map(str::to_string), n.to_string());
+        for op in ops {
+            match op {
+                DiffAst::Add { field } => {
+                    fields.push(field.name.clone());
+                    self.field_docs.insert(key(&field.name), field.doc.clone());
+                }
+                DiffAst::AddConst { field } => {
+                    fields.push(field.name.clone());
+                    self.field_docs.insert(key(&field.name), field.doc.clone());
+                }
+                DiffAst::Remove { name, .. } => {
+                    fields.retain(|f| f != name);
+                    self.field_docs.remove(&key(name));
+                }
+                DiffAst::Rename { from, to, .. } | DiffAst::Transform { from, to, .. } | DiffAst::TransformConst { from, to, .. } => {
+                    if let Some(s) = fields.iter_mut().find(|f| *f == from) {
+                        *s = to.clone();
+                    }
+                    if let Some(d) = self.field_docs.remove(&key(from)) {
+                        self.field_docs.insert(key(to), d);
+                    }
+                }
+                DiffAst::UpdateType { .. } | DiffAst::UpdateConst { .. } => {}
+            }
+        }
+    }
+    fn variants_for(&self, name: &str, ver: Option<i128>) -> &[String] {
+        ver.and_then(|v| self.variants_at_version.get(&(name.into(), v))).or_else(|| self.variants.get(name)).map_or(&[], Vec::as_slice)
+    }
+    fn type_like_names_at(&self, ver: Option<i128>) -> Vec<&str> {
+        self.decls
+            .keys()
+            .map(String::as_str)
+            .filter(|n| ver.is_none_or(|v| self.declared_versions.get(*n).is_some_and(|vs| vs.iter().any(|&d| d <= v))))
+            .collect()
     }
 }
 
 fn field_names(f: &FieldsAst) -> Vec<String> {
-    f.fields
-        .iter()
-        .map(|fld| fld.name.clone())
-        .chain(f.const_fields.iter().map(|c| c.name.clone()))
-        .collect()
+    f.fields.iter().map(|x| x.name.clone()).chain(f.const_fields.iter().map(|x| x.name.clone())).collect()
 }
 
-fn apply_enum(idx: &mut SchemaIndex, e: &EnumDefAst) {
-    match e {
-        EnumDefAst::Definition {
-            name,
-            variants,
-            doc,
-            ..
-        } => {
-            idx.enum_docs.insert(name.clone(), doc.clone());
-            idx.enum_variants.insert(
-                name.clone(),
-                variants.iter().map(|v| v.name.clone()).collect(),
-            );
-            for v in variants {
-                idx.variant_docs
-                    .insert((name.clone(), v.name.clone()), v.doc.clone());
-            }
-        }
-        EnumDefAst::Extension { name, ops, doc, .. } => {
-            if !doc.is_empty() {
-                idx.enum_docs.insert(name.clone(), doc.clone());
-            }
-            let list = idx.enum_variants.entry(name.clone()).or_default();
-            for op in ops {
-                match op {
-                    EnumVariantOpAst::Add {
-                        name: n, doc: vdoc, ..
-                    } => {
-                        list.push(n.clone());
-                        idx.variant_docs
-                            .insert((name.clone(), n.clone()), vdoc.clone());
-                    }
-                    EnumVariantOpAst::Rename { from, to, .. } => {
-                        if let Some(slot) = list.iter_mut().find(|v| *v == from) {
-                            *slot = to.clone();
-                        }
-                        if let Some(d) = idx.variant_docs.remove(&(name.clone(), from.clone())) {
-                            idx.variant_docs.insert((name.clone(), to.clone()), d);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn apply_bitset(idx: &mut SchemaIndex, b: &BitsetDefAst) {
-    match b {
-        BitsetDefAst::Definition {
-            name,
-            variants,
-            doc,
-            ..
-        } => {
-            idx.bitset_docs.insert(name.clone(), doc.clone());
-            idx.bitset_variants.insert(
-                name.clone(),
-                variants.iter().map(|v| v.name.clone()).collect(),
-            );
-            for v in variants {
-                idx.variant_docs
-                    .insert((name.clone(), v.name.clone()), v.doc.clone());
-            }
-        }
-        BitsetDefAst::Extension { name, ops, doc, .. } => {
-            if !doc.is_empty() {
-                idx.bitset_docs.insert(name.clone(), doc.clone());
-            }
-            let list = idx.bitset_variants.entry(name.clone()).or_default();
-            for op in ops {
-                match op {
-                    BitsetOpAst::Add {
-                        name: n, doc: vdoc, ..
-                    } => {
-                        list.push(n.clone());
-                        idx.variant_docs
-                            .insert((name.clone(), n.clone()), vdoc.clone());
-                    }
-                    BitsetOpAst::Remove { name: n, .. } => {
-                        list.retain(|v| v != n);
-                        idx.variant_docs.remove(&(name.clone(), n.clone()));
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn apply_union(idx: &mut SchemaIndex, u: &UnionDefAst) {
-    match u {
-        UnionDefAst::Definition {
-            name,
-            variants,
-            doc,
-            ..
-        } => {
-            idx.union_docs.insert(name.clone(), doc.clone());
-            idx.union_variants.insert(
-                name.clone(),
-                variants.iter().map(|v| v.name.clone()).collect(),
-            );
-            for v in variants {
-                idx.variant_docs
-                    .insert((name.clone(), v.name.clone()), v.doc.clone());
-            }
-        }
-        UnionDefAst::Extension { name, ops, doc, .. } => {
-            if !doc.is_empty() {
-                idx.union_docs.insert(name.clone(), doc.clone());
-            }
-            let list = idx.union_variants.entry(name.clone()).or_default();
-            for op in ops {
-                match op {
-                    UnionVariantOpAst::Add {
-                        name: n, doc: vdoc, ..
-                    } => {
-                        list.push(n.clone());
-                        idx.variant_docs
-                            .insert((name.clone(), n.clone()), vdoc.clone());
-                    }
-                    UnionVariantOpAst::Rename { from, to, .. } => {
-                        if let Some(slot) = list.iter_mut().find(|v| *v == from) {
-                            *slot = to.clone();
-                        }
-                        if let Some(d) = idx.variant_docs.remove(&(name.clone(), from.clone())) {
-                            idx.variant_docs.insert((name.clone(), to.clone()), d);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn apply_diff_docs(idx: &mut SchemaIndex, owner: Option<&str>, ops: &[DiffAst]) {
-    let key = |name: &str| (owner.map(str::to_string), name.to_string());
+fn apply_diff_asts(fields: &mut Vec<(String, TypeAst, bool)>, ops: &[DiffAst]) {
     for op in ops {
         match op {
-            DiffAst::Add { field } => {
-                idx.field_docs.insert(key(&field.name), field.doc.clone());
-            }
-            DiffAst::AddConst { field } => {
-                idx.field_docs.insert(key(&field.name), field.doc.clone());
-            }
-            DiffAst::Remove { name, .. } => {
-                idx.field_docs.remove(&key(name));
-            }
-            DiffAst::Rename { from, to, .. } | DiffAst::Transform { from, to, .. } => {
-                if let Some(doc) = idx.field_docs.remove(&key(from)) {
-                    idx.field_docs.insert(key(to), doc);
-                }
-            }
-            DiffAst::TransformConst { from, to, .. } => {
-                if let Some(doc) = idx.field_docs.remove(&key(from)) {
-                    idx.field_docs.insert(key(to), doc);
-                }
-            }
-            DiffAst::UpdateType { .. } | DiffAst::UpdateConst { .. } => {}
-        }
-    }
-}
-
-fn apply_diff(fields: &mut Vec<String>, ops: &[DiffAst]) {
-    for op in ops {
-        match op {
-            DiffAst::Add { field } => fields.push(field.name.clone()),
-            DiffAst::AddConst { field } => fields.push(field.name.clone()),
-            DiffAst::Remove { name, .. } => fields.retain(|f| f != name),
-            DiffAst::Rename { from, to, .. } | DiffAst::Transform { from, to, .. } => {
-                if let Some(slot) = fields.iter_mut().find(|f| *f == from) {
-                    *slot = to.clone();
-                }
-            }
-            DiffAst::TransformConst { from, to, .. } => {
-                if let Some(slot) = fields.iter_mut().find(|f| *f == from) {
-                    *slot = to.clone();
-                }
-            }
-            DiffAst::UpdateType { .. } | DiffAst::UpdateConst { .. } => {}
-        }
-    }
-}
-
-fn apply_diff_to_field_asts(fields: &mut Vec<(String, TypeAst, bool)>, ops: &[DiffAst]) {
-    for op in ops {
-        match op {
-            DiffAst::Add { field } => {
-                fields.push((field.name.clone(), field.ty.clone(), field.lazy));
-            }
-            DiffAst::Remove { name, .. } => fields.retain(|(n, _, _)| n != name),
+            DiffAst::Add { field } => fields.push((field.name.clone(), field.ty.clone(), field.lazy)),
+            DiffAst::Remove { name, .. } => fields.retain(|(n, ..)| n != name),
             DiffAst::Rename { from, to, .. } => {
-                if let Some(f) = fields.iter_mut().find(|(n, _, _)| n == from) {
+                if let Some(f) = fields.iter_mut().find(|(n, ..)| n == from) {
                     f.0 = to.clone();
                 }
             }
             DiffAst::UpdateType { name, ty, lazy, .. } => {
-                if let Some(f) = fields.iter_mut().find(|(n, _, _)| n == name) {
-                    f.1 = ty.clone();
-                    f.2 = *lazy;
+                if let Some(f) = fields.iter_mut().find(|(n, ..)| n == name) {
+                    (f.1, f.2) = (ty.clone(), *lazy);
                 }
             }
-            DiffAst::Transform {
-                from, to, ty, lazy, ..
-            } => {
-                if let Some(f) = fields.iter_mut().find(|(n, _, _)| n == from) {
+            DiffAst::Transform { from, to, ty, lazy, .. } => {
+                if let Some(f) = fields.iter_mut().find(|(n, ..)| n == from) {
                     f.0 = to.clone();
-                    if let Some(ty) = ty {
-                        f.1 = ty.clone();
+                    if let Some(t) = ty {
+                        f.1 = t.clone();
                     }
                     f.2 = *lazy;
                 }
             }
-            DiffAst::AddConst { .. }
-            | DiffAst::TransformConst { .. }
-            | DiffAst::UpdateConst { .. } => {}
+            _ => {}
         }
     }
 }
@@ -419,73 +247,44 @@ pub(crate) enum Tok {
     Number(String),
     Punct(char),
     DoubleColon,
+    Arrow,
     Newline,
 }
 
 pub(crate) fn tokenize_prefix(src: &str) -> Vec<Tok> {
-    let mut toks = Vec::new();
-    let mut chars = src.char_indices().peekable();
+    let (mut toks, mut chars) = (Vec::new(), src.char_indices().peekable());
     while let Some((start, c)) = chars.next() {
-        if c == '\n' {
-            toks.push(Tok::Newline);
-            continue;
-        }
-        if c.is_whitespace() {
-            continue;
-        }
-        if c == '/' && matches!(chars.peek(), Some(&(_, '/'))) {
-            while let Some(&(_, ch)) = chars.peek() {
-                if ch == '\n' {
-                    break;
-                }
-                chars.next();
-            }
-            continue;
-        }
-        if c == '"' {
-            while let Some((_, ch)) = chars.next() {
-                if ch == '\\' {
-                    chars.next();
-                    continue;
-                }
-                if ch == '"' {
-                    break;
+        match c {
+            '\n' => toks.push(Tok::Newline),
+            c if c.is_whitespace() => {}
+            '/' if matches!(chars.peek(), Some(&(_, '/'))) => while chars.next_if(|&(_, ch)| ch != '\n').is_some() {},
+            '"' => {
+                while let Some((_, ch)) = chars.next() {
+                    if ch == '\\' {
+                        chars.next();
+                    } else if ch == '"' {
+                        break;
+                    }
                 }
             }
-            continue;
-        }
-        if c.is_alphabetic() || c == '_' {
-            let mut end = start + c.len_utf8();
-            while let Some(&(idx, ch)) = chars.peek() {
-                if ch == '_' || ch.is_alphanumeric() {
-                    end = idx + ch.len_utf8();
-                    chars.next();
-                } else {
-                    break;
+            c if c.is_alphabetic() || c == '_' => {
+                let mut end = start + c.len_utf8();
+                while let Some((i, ch)) = chars.next_if(|&(_, ch)| ch == '_' || ch.is_alphanumeric()) {
+                    end = i + ch.len_utf8();
                 }
+                toks.push(Tok::Ident(src[start..end].into()));
             }
-            toks.push(Tok::Ident(src[start..end].to_string()));
-            continue;
-        }
-        if c.is_ascii_digit() {
-            let mut end = start + c.len_utf8();
-            while let Some(&(idx, ch)) = chars.peek() {
-                if ch.is_ascii_digit() || ch == '.' {
-                    end = idx + ch.len_utf8();
-                    chars.next();
-                } else {
-                    break;
+            c if c.is_ascii_digit() => {
+                let mut end = start + c.len_utf8();
+                while let Some((i, ch)) = chars.next_if(|&(_, ch)| ch.is_ascii_digit() || ch == '.') {
+                    end = i + ch.len_utf8();
                 }
+                toks.push(Tok::Number(src[start..end].into()));
             }
-            toks.push(Tok::Number(src[start..end].to_string()));
-            continue;
+            ':' if chars.next_if(|&(_, ch)| ch == ':').is_some() => toks.push(Tok::DoubleColon),
+            '-' if chars.next_if(|&(_, ch)| ch == '>').is_some() => toks.push(Tok::Arrow),
+            _ => toks.push(Tok::Punct(c)),
         }
-        if c == ':' && matches!(chars.peek(), Some(&(_, ':'))) {
-            chars.next();
-            toks.push(Tok::DoubleColon);
-            continue;
-        }
-        toks.push(Tok::Punct(c));
     }
     toks
 }
@@ -511,15 +310,21 @@ pub(crate) struct ScanState {
 }
 
 pub(crate) fn scan(tokens: &[Tok]) -> ScanState {
-    let mut stack = vec![BlockKind::Root];
-    let mut consumed: Vec<HashSet<String>> = vec![HashSet::new()];
-    let mut pending: Vec<Tok> = Vec::new();
-    let mut depth = 0i32;
-
+    let (mut stack, mut consumed, mut pending, mut depth) = (vec![BlockKind::Root], vec![HashSet::new()], Vec::new(), 0i32);
     for tok in tokens {
         match tok {
             Tok::Punct('{') => {
-                stack.push(classify_header(&pending));
+                stack.push(match pending.as_slice() {
+                    [Tok::Ident(k), Tok::Ident(_), ..] if k == "schema" => BlockKind::Schema,
+                    [Tok::Ident(k), Tok::Number(n), ..] if k == "version" => BlockKind::Version(n.parse().unwrap_or(0)),
+                    [Tok::Ident(k), Tok::Ident(n), ..] if k == "type" => BlockKind::TypeDef(n.clone()),
+                    [Tok::Ident(k), Tok::Ident(n), ..] if k == "enum" => BlockKind::EnumDef(n.clone()),
+                    [Tok::Ident(k), Tok::Ident(n), ..] if k == "union" => BlockKind::UnionDef(n.clone()),
+                    [Tok::Ident(k), Tok::Ident(n), ..] if k == "bitset" => BlockKind::BitsetDef(n.clone()),
+                    [Tok::Ident(k), ..] if k == "fields" => BlockKind::Fields,
+                    [Tok::Ident(k), ..] if k == "diff" => BlockKind::Diff,
+                    _ => BlockKind::Other,
+                });
                 consumed.push(HashSet::new());
                 pending.clear();
                 depth = 0;
@@ -532,17 +337,15 @@ pub(crate) fn scan(tokens: &[Tok]) -> ScanState {
                 pending.clear();
                 depth = 0;
             }
-            Tok::Newline => {
-                if depth == 0 {
-                    if matches!(stack.last(), Some(BlockKind::Diff))
-                        && let [Tok::Punct(op), Tok::Ident(name), ..] = pending.as_slice()
-                        && matches!(op, '-' | '~')
-                    {
-                        consumed.last_mut().unwrap().insert(name.clone());
-                    }
-                    pending.clear();
+            Tok::Newline if depth == 0 => {
+                if matches!(stack.last(), Some(BlockKind::Diff))
+                    && let [Tok::Punct('-' | '~'), Tok::Ident(n), ..] = pending.as_slice()
+                {
+                    consumed.last_mut().unwrap().insert(n.clone());
                 }
+                pending.clear();
             }
+            Tok::Newline => {}
             Tok::Punct(c @ ('(' | '[' | '<')) => {
                 depth += 1;
                 pending.push(Tok::Punct(*c));
@@ -553,1328 +356,477 @@ pub(crate) fn scan(tokens: &[Tok]) -> ScanState {
             }
             other => pending.push(other.clone()),
         }
-        if pending.len() > 16 {
-            pending.remove(0);
-        }
     }
-
-    ScanState {
-        stack,
-        pending,
-        consumed,
-    }
+    ScanState { stack, pending, consumed }
 }
 
-fn classify_header(pending: &[Tok]) -> BlockKind {
-    match pending {
-        [Tok::Ident(k), Tok::Ident(_), ..] if k == "schema" => BlockKind::Schema,
-        [Tok::Ident(k), Tok::Number(n), ..] if k == "version" => {
-            BlockKind::Version(n.parse().unwrap_or(0))
-        }
-        [Tok::Ident(k), Tok::Ident(name), ..] if k == "type" => BlockKind::TypeDef(name.clone()),
-        [Tok::Ident(k), Tok::Ident(name), ..] if k == "enum" => BlockKind::EnumDef(name.clone()),
-        [Tok::Ident(k), Tok::Ident(name), ..] if k == "union" => BlockKind::UnionDef(name.clone()),
-        [Tok::Ident(k), Tok::Ident(name), ..] if k == "bitset" => {
-            BlockKind::BitsetDef(name.clone())
-        }
-        [Tok::Ident(k), ..] if k == "fields" => BlockKind::Fields,
-        [Tok::Ident(k), ..] if k == "diff" => BlockKind::Diff,
-        _ => BlockKind::Other,
-    }
-}
-
-fn current_version(stack: &[BlockKind]) -> Option<i128> {
-    stack.iter().rev().find_map(|f| {
-        if let BlockKind::Version(v) = f {
-            Some(*v)
-        } else {
-            None
-        }
-    })
-}
-
-fn enclosing_type_params(stack: &[BlockKind], idx: &SchemaIndex) -> Vec<String> {
-    stack
-        .iter()
-        .rev()
-        .find_map(|frame| match frame {
-            BlockKind::TypeDef(name) => idx.generic_params.get(name),
-            _ => None,
-        })
-        .cloned()
-        .unwrap_or_default()
-}
-
-fn find_diff_context(stack: &[BlockKind]) -> Option<(Option<String>, i128)> {
-    if !matches!(stack.last(), Some(BlockKind::Diff)) {
-        return None;
-    }
-    let mut owner = None;
-    let mut version = None;
-    for frame in stack.iter().rev() {
-        match frame {
-            BlockKind::TypeDef(name) if owner.is_none() => owner = Some(name.clone()),
-            BlockKind::Version(v) if version.is_none() => version = Some(*v),
-            _ => {}
-        }
-    }
-    version.map(|v| (owner, v))
-}
-
-/// ident before the innermost open bracket, plus whether it's an `extends Name<...>` arg list rather than some other `<...>` use
-fn enclosing_call(pending: &[Tok]) -> Option<(Option<String>, char, bool)> {
-    let mut stack: Vec<(Option<String>, char, bool)> = Vec::new();
-    let mut last_ident: Option<String> = None;
-    let mut prev_ident: Option<String> = None;
-    for tok in pending {
+pub(crate) fn enclosing_open(tokens: &[Tok]) -> Option<(usize, char)> {
+    let mut depth = 0i32;
+    for (i, tok) in tokens.iter().enumerate().rev() {
         match tok {
-            Tok::Ident(s) => {
-                prev_ident = last_ident.take();
-                last_ident = Some(s.clone());
-            }
-            Tok::Punct(c @ ('(' | '[' | '<')) => {
-                let is_extends_args = matches!(&prev_ident, Some(p) if p == "extends");
-                stack.push((last_ident.take(), *c, is_extends_args));
-                prev_ident = None;
-            }
-            Tok::Punct(')' | ']' | '>') => {
-                stack.pop();
-            }
-            Tok::Punct(',') | Tok::Punct(':') => {}
-            _ => {
-                last_ident = None;
-                prev_ident = None;
-            }
-        }
-    }
-    stack.last().cloned()
-}
-
-enum Ctx {
-    FileRoot,
-    SchemaBody {
-        next_version: i128,
-    },
-    VersionBody(i128),
-    DiffLineStart,
-    DiffOldFieldName {
-        owner_type: Option<String>,
-        version: i128,
-        already_used: HashSet<String>,
-    },
-    TypePosition {
-        version: Option<i128>,
-        own_params: Vec<String>,
-    },
-    ExtendsName(Option<i128>),
-    // like TypePosition, but `_` (drop this ancestor parameter) is also valid
-    ExtendsGenericArgs {
-        version: Option<i128>,
-        own_params: Vec<String>,
-    },
-    ArrayElementType {
-        delta: bool,
-        version: Option<i128>,
-        own_params: Vec<String>,
-    },
-    ExtendsVersion {
-        name: String,
-        before_version: Option<i128>,
-    },
-    ImportVersion {
-        alias: String,
-    },
-    ImportPath {
-        dir_prefix: String,
-        partial: String,
-    },
-    VariantAccess {
-        name: String,
-        version: Option<i128>,
-    },
-    VFloatParam,
-    ConstraintParam,
-    BitsetLiteralField {
-        bitset_name: String,
-        used: HashSet<String>,
-        version: Option<i128>,
-    },
-    BitsetLiteralValue,
-    ArraySuffixModifier {
-        delta_eligible: bool,
-    },
-    DefaultValue(DefaultKind),
-    Unknown,
-}
-
-fn determine_ctx(state: &ScanState, idx: &SchemaIndex) -> Ctx {
-    let pending = &state.pending;
-    let stack = &state.stack;
-
-    if let Some(type_tokens) = type_tokens_before_default(pending)
-        && let Some(kind) = classify_default_type(type_tokens, idx, current_version(stack))
-    {
-        return Ctx::DefaultValue(kind);
-    }
-
-    if let [.., Tok::Ident(name), Tok::Punct('@')] = pending.as_slice() {
-        let preceded_by_extends = pending.len() >= 3
-            && matches!(&pending[pending.len() - 3], Tok::Ident(k) if k == "extends");
-
-        if preceded_by_extends {
-            return Ctx::ExtendsVersion {
-                name: name.clone(),
-                before_version: current_version(stack),
-            };
-        }
-        if idx.import_aliases.contains(name) {
-            return Ctx::ImportVersion {
-                alias: name.clone(),
-            };
-        }
-        return Ctx::Unknown;
-    }
-
-    if matches!(
-        pending.as_slice(),
-        [.., Tok::Ident(_), Tok::DoubleColon]
-            | [.., Tok::Ident(_), Tok::DoubleColon, Tok::Ident(_)]
-    ) {
-        let name = match pending.as_slice() {
-            [.., Tok::Ident(n), Tok::DoubleColon] => n.clone(),
-            [.., Tok::Ident(n), Tok::DoubleColon, Tok::Ident(_)] => n.clone(),
-            _ => unreachable!(),
-        };
-        return Ctx::VariantAccess {
-            name,
-            version: current_version(stack),
-        };
-    }
-
-    if let Some(info) = array_suffix_info(pending) {
-        let eligible = match &info.element {
-            ArrayElement::Scalar(name) => is_delta_eligible_str(name),
-            ArrayElement::Other => false,
-        };
-        return Ctx::ArraySuffixModifier {
-            delta_eligible: eligible && !info.already_has_delta,
-        };
-    }
-
-    if bitset_literal_value_info(pending, idx).is_some() {
-        return Ctx::BitsetLiteralValue;
-    }
-
-    if let Some((owner, bracket, is_extends_args)) = enclosing_call(pending) {
-        match (owner.as_deref(), bracket) {
-            (Some("vfloat"), '(') => return Ctx::VFloatParam,
-            (Some(name), '(') if is_constrainable_scalar(name) => return Ctx::ConstraintParam,
-            (Some(name), '(') if idx.bitset_names.contains(name) => {
-                let used = find_enclosing_open_paren(pending)
-                    .map(|open_idx| used_bitset_flags(pending, open_idx))
-                    .unwrap_or_default();
-                return Ctx::BitsetLiteralField {
-                    bitset_name: name.to_string(),
-                    used,
-                    version: current_version(stack),
-                };
-            }
-            (_, '[') => {
-                return Ctx::ArrayElementType {
-                    delta: false,
-                    version: current_version(stack),
-                    own_params: enclosing_type_params(stack, idx),
-                };
-            }
-            (_, '<') if is_extends_args => {
-                return Ctx::ExtendsGenericArgs {
-                    version: current_version(stack),
-                    own_params: enclosing_type_params(stack, idx),
-                };
-            }
-            // `type Name<...>` own param list is fresh idents, not references — nothing to suggest
-            (_, '<') if matches!(pending.first(), Some(Tok::Ident(k)) if k == "type") => {
-                return Ctx::Unknown;
-            }
-            (_, '<') => {
-                return Ctx::TypePosition {
-                    version: current_version(stack),
-                    own_params: enclosing_type_params(stack, idx),
-                };
-            }
+            Tok::Punct(')' | ']' | '>') => depth += 1,
+            Tok::Punct(c @ ('(' | '[' | '<')) if depth == 0 => return Some((i, *c)),
+            Tok::Punct('(' | '[' | '<') => depth -= 1,
             _ => {}
         }
     }
-
-    if matches!(pending.last(), Some(Tok::Ident(k)) if k == "extends") {
-        return Ctx::ExtendsName(current_version(stack));
-    }
-    if pending.len() >= 2
-        && let (Tok::Ident(k), Tok::Ident(_)) =
-            (&pending[pending.len() - 2], &pending[pending.len() - 1])
-        && k == "extends"
-    {
-        return Ctx::ExtendsName(current_version(stack));
-    }
-
-    if matches!(pending.last(), Some(Tok::Punct(':'))) {
-        return Ctx::TypePosition {
-            version: current_version(stack),
-            own_params: enclosing_type_params(stack, idx),
-        };
-    }
-
-    if pending.len() >= 2
-        && let (Tok::Punct(':'), Tok::Ident(_)) =
-            (&pending[pending.len() - 2], &pending[pending.len() - 1])
-    {
-        return Ctx::TypePosition {
-            version: current_version(stack),
-            own_params: enclosing_type_params(stack, idx),
-        };
-    }
-
-    if let Some((owner, version)) = find_diff_context(stack) {
-        match pending.as_slice() {
-            [] => return Ctx::DiffLineStart,
-            [Tok::Punct('-' | '~')] => {
-                return Ctx::DiffOldFieldName {
-                    owner_type: owner,
-                    version,
-                    already_used: state.consumed.last().cloned().unwrap_or_default(),
-                };
-            }
-            [Tok::Punct('-' | '~'), Tok::Ident(_)] => {
-                return Ctx::DiffOldFieldName {
-                    owner_type: owner,
-                    version,
-                    already_used: state.consumed.last().cloned().unwrap_or_default(),
-                };
-            }
-            _ => {}
-        }
-    }
-
-    if matches!(stack.last(), Some(BlockKind::Schema)) && pending.is_empty() {
-        let next_version = idx
-            .fields_before_version
-            .keys()
-            .max()
-            .copied()
-            .map(|v| v + 1)
-            .unwrap_or(1);
-        return Ctx::SchemaBody { next_version };
-    }
-
-    if let Some(BlockKind::Version(version)) = stack.last()
-        && pending.is_empty()
-    {
-        return Ctx::VersionBody(*version);
-    }
-
-    if matches!(stack.last(), Some(BlockKind::Root)) && pending.is_empty() {
-        return Ctx::FileRoot;
-    }
-
-    Ctx::Unknown
+    None
 }
 
-pub fn completions_for_position(
-    text: &str,
-    offset: usize,
-    idx: &SchemaIndex,
-    schema_path: Option<&Path>,
-) -> Vec<CompletionItem> {
+pub(crate) fn matching_open(tokens: &[Tok], close_idx: usize) -> Option<usize> {
+    let (open, close) = match tokens.get(close_idx) {
+        Some(Tok::Punct(']')) => ('[', ']'),
+        Some(Tok::Punct(')')) => ('(', ')'),
+        Some(Tok::Punct('>')) => ('<', '>'),
+        _ => return None,
+    };
+    let mut depth = 0i32;
+    for i in (0..=close_idx).rev() {
+        if tokens[i] == Tok::Punct(close) {
+            depth += 1;
+        } else if tokens[i] == Tok::Punct(open) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+pub fn completions_for_position(text: &str, offset: usize, idx: &SchemaIndex, schema_path: Option<&Path>) -> Vec<CompletionItem> {
     if cursor_in_line_comment(text, offset) {
         return Vec::new();
     }
-
-    let ctx = import_path_ctx(text, offset).unwrap_or_else(|| {
-        let prefix = &text[..offset.min(text.len())];
-        let tokens = tokenize_prefix(prefix);
-        let state = scan(&tokens);
-        let mut ctx = determine_ctx(&state, idx);
-        if let Ctx::ArrayElementType {
-            version,
-            own_params,
-            ..
-        } = ctx
-        {
-            ctx = Ctx::ArrayElementType {
-                delta: suffix_has_delta(text, offset),
-                version,
-                own_params,
-            };
-        }
-        ctx
-    });
-    let has_value_after = cursor_already_has_value(text, offset);
-
-    match ctx {
-        Ctx::VersionBody(v) => {
-            let mut snippets = vec![
-                snippet("type", "type $1 {\n\t$0\n}", "define a type"),
-                snippet("enum", "enum $1 {\n\t$0\n}", "define an enum"),
-                snippet("union", "union $1 {\n\t$0\n}", "define a union"),
-                snippet("bitset", "bitset $1 {\n\t$0\n}", "define a bitset"),
-            ];
-
-            if v == 1 {
-                snippets.insert(
-                    0,
-                    snippet("fields", "fields {\n\t$0\n}", "field declarations block"),
-                );
-            } else if v > 1 {
-                snippets.insert(0, snippet("diff", "diff {\n\t$0\n}", "schema diff block"));
-            }
-
-            snippets
-        }
-
-        Ctx::DiffLineStart => ["+", "-", "~"]
-            .iter()
-            .map(|op| CompletionItem {
-                label: op.to_string(),
-                kind: Some(CompletionItemKind::OPERATOR),
-                detail: Some(match *op {
-                    "+" => "add a field/variant".into(),
-                    "-" => "remove a field/variant".into(),
-                    _ => "rename or retype a field/variant".into(),
-                }),
-                ..Default::default()
-            })
-            .collect(),
-
-        Ctx::DiffOldFieldName {
-            owner_type,
-            version,
-            already_used,
-        } => {
-            let names: &[String] = match &owner_type {
-                Some(ty) => idx
-                    .type_fields_before_version
-                    .get(&(ty.clone(), version))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-                None => idx
-                    .fields_before_version
-                    .get(&version)
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]),
-            };
-            names
-                .iter()
-                .filter(|n| !already_used.contains(*n))
-                .map(|n| CompletionItem {
-                    label: n.clone(),
-                    kind: Some(CompletionItemKind::FIELD),
-                    documentation: idx
-                        .field_docs
-                        .get(&(owner_type.clone(), n.clone()))
-                        .and_then(|d| doc_to_documentation(d)),
-                    ..Default::default()
-                })
-                .collect()
-        }
-
-        Ctx::ExtendsName(version) => idx
-            .type_like_names_at(version)
-            .into_iter()
-            .map(|n| CompletionItem {
-                label: n.to_string(),
-                kind: Some(CompletionItemKind::CLASS),
-                documentation: type_like_doc(idx, n).and_then(|d| doc_to_documentation(d)),
-                ..Default::default()
-            })
-            .collect(),
-
-        Ctx::ExtendsVersion {
-            name,
-            before_version,
-        } => idx
-            .versions_for(&name)
-            .iter()
-            .filter(|v| before_version.is_none_or(|bv| **v < bv))
-            .map(|v| CompletionItem {
-                label: v.to_string(),
-                kind: Some(CompletionItemKind::CONSTANT),
-                ..Default::default()
-            })
-            .collect(),
-
-        Ctx::ImportVersion { alias } => idx
-            .import_versions
-            .get(&alias)
-            .into_iter()
-            .flatten()
-            .map(|v| CompletionItem {
-                label: v.to_string(),
-                kind: Some(CompletionItemKind::CONSTANT),
-                detail: Some(format!("version of imported schema `{alias}`")),
-                ..Default::default()
-            })
-            .collect(),
-
-        Ctx::ImportPath {
-            dir_prefix,
-            partial,
-        } => match schema_path {
-            Some(path) => import_path_completions(path, &dir_prefix, &partial),
-            None => Vec::new(),
-        },
-
-        Ctx::VariantAccess { name, version } => {
-            let variants: &[String] = if idx.enum_names.contains(&name) {
-                version
-                    .and_then(|v| idx.enum_variants_at_version.get(&(name.clone(), v)))
-                    .or_else(|| idx.enum_variants.get(&name))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[])
-            } else if idx.union_names.contains(&name) {
-                version
-                    .and_then(|v| idx.union_variants_at_version.get(&(name.clone(), v)))
-                    .or_else(|| idx.union_variants.get(&name))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[])
-            } else {
-                &[]
-            };
-
-            variants
-                .iter()
-                .map(|v| CompletionItem {
-                    label: v.clone(),
-                    kind: Some(CompletionItemKind::ENUM_MEMBER),
-                    documentation: idx
-                        .variant_docs
-                        .get(&(name.clone(), v.clone()))
-                        .and_then(|d| doc_to_documentation(d)),
-                    ..Default::default()
-                })
-                .collect()
-        }
-
-        Ctx::TypePosition {
-            version,
-            own_params,
-        } => type_position_items(idx, version, &own_params),
-
-        Ctx::ExtendsGenericArgs {
-            version,
-            own_params,
-        } => {
-            let mut items = type_position_items(idx, version, &own_params);
-            items.push(CompletionItem {
-                label: "_".into(),
-                kind: Some(CompletionItemKind::KEYWORD),
-                detail: Some("drop this ancestor type parameter".into()),
-                ..Default::default()
-            });
-            items
-        }
-
-        Ctx::ArrayElementType { delta: true, .. } => {
-            const NUMBER_PRIMITIVES: &[&str] = &[
-                "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "varint32",
-                "varint64",
-            ];
-            NUMBER_PRIMITIVES
-                .iter()
-                .map(|p| CompletionItem {
-                    label: p.to_string(),
-                    kind: Some(CompletionItemKind::TYPE_PARAMETER),
-                    ..Default::default()
-                })
-                .collect()
-        }
-        Ctx::ArrayElementType {
-            delta: false,
-            version,
-            own_params,
-        } => type_position_items(idx, version, &own_params),
-
-        Ctx::VFloatParam => ["min", "max", "step"]
-            .iter()
-            .map(|p| CompletionItem {
-                label: format!("{p}:"),
-                insert_text: Some(format!("{p}: $0")),
-                insert_text_format: Some(InsertTextFormat::SNIPPET),
-                kind: Some(CompletionItemKind::PROPERTY),
-                ..Default::default()
-            })
-            .collect(),
-
-        Ctx::ConstraintParam => ["min", "max"]
-            .iter()
-            .map(|p| CompletionItem {
-                label: format!("{p}:"),
-                insert_text: Some(format!("{p}: $0")),
-                insert_text_format: Some(InsertTextFormat::SNIPPET),
-                kind: Some(CompletionItemKind::PROPERTY),
-                ..Default::default()
-            })
-            .collect(),
-
-        Ctx::BitsetLiteralField {
-            bitset_name,
-            used,
-            version,
-        } => {
-            let variants: &[String] = version
-                .and_then(|v| {
-                    idx.bitset_variants_at_version
-                        .get(&(bitset_name.clone(), v))
-                })
-                .or_else(|| idx.bitset_variants.get(&bitset_name))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-
-            variants
-                .iter()
-                .filter(|v| !used.contains(*v))
-                .map(|v| {
-                    let documentation = idx
-                        .variant_docs
-                        .get(&(bitset_name.clone(), v.clone()))
-                        .and_then(|d| doc_to_documentation(d));
-                    if has_value_after {
-                        CompletionItem {
-                            label: v.clone(),
-                            kind: Some(CompletionItemKind::PROPERTY),
-                            documentation,
-                            ..Default::default()
-                        }
-                    } else {
-                        CompletionItem {
-                            label: format!("{v}:"),
-                            insert_text: Some(format!("{v}: $0")),
-                            insert_text_format: Some(InsertTextFormat::SNIPPET),
-                            kind: Some(CompletionItemKind::PROPERTY),
-                            documentation,
-                            ..Default::default()
-                        }
-                    }
-                })
-                .collect()
-        }
-
-        Ctx::ArraySuffixModifier { delta_eligible } => {
-            let mut items = if delta_eligible {
-                vec![
-                    CompletionItem {
-                        label: "delta".to_string(),
-                        kind: Some(CompletionItemKind::KEYWORD),
-                        detail: Some("delta-encode this array (integer elements only)".into()),
-                        ..Default::default()
-                    },
-                    CompletionItem {
-                        label: "delta, size".to_string(),
-                        insert_text: Some("delta, $1".into()),
-                        insert_text_format: Some(InsertTextFormat::SNIPPET),
-                        kind: Some(CompletionItemKind::SNIPPET),
-                        detail: Some("fixed-size delta array".into()),
-                        ..Default::default()
-                    },
-                ]
-            } else {
-                Vec::new()
-            };
-            // same suffix slot also accepts (min:, max:), independent of delta-eligibility
-            items.extend(["min", "max"].iter().map(|p| CompletionItem {
-                label: format!("{p}:"),
-                insert_text: Some(format!("{p}: $0")),
-                insert_text_format: Some(InsertTextFormat::SNIPPET),
-                kind: Some(CompletionItemKind::PROPERTY),
-                detail: Some("bounds this array's element count".into()),
-                ..Default::default()
-            }));
-            items
-        }
-        Ctx::FileRoot => vec![snippet(
-            "schema",
-            "schema $1 {\n\t$0\n}",
-            "define a new schema",
-        )],
-        Ctx::SchemaBody { next_version } => vec![
-            snippet(
-                &format!("version {next_version}"),
-                &format!("version {next_version} {{\n\t$0\n}}"),
-                &format!("add version {next_version} block"),
-            ),
-            snippet("import", "import \"$1\" as $2", "import another schema"),
-        ],
-        Ctx::DefaultValue(kind) => match kind {
-            DefaultKind::Bool => ["true", "false"]
-                .iter()
-                .map(|v| CompletionItem {
-                    label: v.to_string(),
-                    kind: Some(CompletionItemKind::VALUE),
-                    ..Default::default()
-                })
-                .collect(),
-
-            DefaultKind::Str => vec![CompletionItem {
-                label: "\"\"".into(),
-                insert_text: Some("\"$0\"".into()),
-                insert_text_format: Some(InsertTextFormat::SNIPPET),
-                kind: Some(CompletionItemKind::VALUE),
-                ..Default::default()
-            }],
-
-            DefaultKind::Array => vec![CompletionItem {
-                label: "[]".into(),
-                insert_text: Some("[$0]".into()),
-                insert_text_format: Some(InsertTextFormat::SNIPPET),
-                kind: Some(CompletionItemKind::VALUE),
-                ..Default::default()
-            }],
-
-            DefaultKind::Map => vec![CompletionItem {
-                label: "{}".into(),
-                insert_text: Some("{$0}".into()),
-                insert_text_format: Some(InsertTextFormat::SNIPPET),
-                kind: Some(CompletionItemKind::VALUE),
-                ..Default::default()
-            }],
-
-            DefaultKind::Enum(name, version) => {
-                let variants: &[String] = version
-                    .and_then(|v| idx.enum_variants_at_version.get(&(name.clone(), v)))
-                    .or_else(|| idx.enum_variants.get(&name))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-
-                variants
-                    .iter()
-                    .map(|v| CompletionItem {
-                        label: format!("{name}::{v}"),
-                        kind: Some(CompletionItemKind::ENUM_MEMBER),
-                        documentation: idx
-                            .variant_docs
-                            .get(&(name.clone(), v.clone()))
-                            .and_then(|d| doc_to_documentation(d)),
-                        ..Default::default()
-                    })
-                    .collect()
-            }
-
-            DefaultKind::Bitset(name) => vec![
-                CompletionItem {
-                    label: "0".into(),
-                    detail: Some("no flags set".into()),
-                    kind: Some(CompletionItemKind::VALUE),
-                    ..Default::default()
-                },
-                CompletionItem {
-                    label: format!("{name}(...)"),
-                    insert_text: Some(format!("{name}($1: $2)")),
-                    insert_text_format: Some(InsertTextFormat::SNIPPET),
-                    kind: Some(CompletionItemKind::SNIPPET),
-                    detail: Some("bitset literal".into()),
-                    ..Default::default()
-                },
-            ],
-
-            DefaultKind::VFloat(min) => {
-                let v = min.unwrap_or_else(|| "0.0".into());
-                vec![CompletionItem {
-                    label: v.clone(),
-                    insert_text: Some(v),
-                    kind: Some(CompletionItemKind::VALUE),
-                    detail: Some("min value".into()),
-                    ..Default::default()
-                }]
-            }
-        },
-        Ctx::BitsetLiteralValue => ["true", "false"]
-            .iter()
-            .map(|v| CompletionItem {
-                label: v.to_string(),
-                kind: Some(CompletionItemKind::VALUE),
-                ..Default::default()
-            })
-            .collect(),
-        Ctx::Unknown => Vec::new(),
+    if let Some((dir, partial)) = import_path_parts(text, offset) {
+        return schema_path.map_or_else(Vec::new, |p| import_path_completions(p, &dir, &partial));
     }
-}
-
-fn snippet(label: &str, insert: &str, detail: &str) -> CompletionItem {
-    CompletionItem {
-        label: label.to_string(),
-        insert_text: Some(insert.to_string()),
-        insert_text_format: Some(InsertTextFormat::SNIPPET),
-        kind: Some(CompletionItemKind::KEYWORD),
-        detail: Some(detail.to_string()),
-        ..Default::default()
-    }
-}
-
-fn generic_instantiation_item(
-    name: &str,
-    params: &[String],
-    documentation: Option<Documentation>,
-) -> CompletionItem {
-    let placeholders = (1..=params.len())
-        .map(|i| format!("${i}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    CompletionItem {
-        label: format!("{name}<{}>", params.join(", ")),
-        insert_text: Some(format!("{name}<{placeholders}>")),
-        insert_text_format: Some(InsertTextFormat::SNIPPET),
-        kind: Some(CompletionItemKind::SNIPPET),
-        detail: Some("generic type".into()),
-        documentation,
-        ..Default::default()
-    }
-}
-
-fn type_like_doc<'a>(idx: &'a SchemaIndex, name: &str) -> Option<&'a Vec<String>> {
-    idx.type_docs
-        .get(name)
-        .or_else(|| idx.enum_docs.get(name))
-        .or_else(|| idx.union_docs.get(name))
-        .or_else(|| idx.bitset_docs.get(name))
-}
-
-fn doc_to_documentation(doc: &[String]) -> Option<Documentation> {
-    if doc.is_empty() {
-        None
-    } else {
-        Some(Documentation::MarkupContent(MarkupContent {
-            kind: MarkupKind::Markdown,
-            value: doc.join("\n"),
-        }))
-    }
-}
-
-fn type_position_items(
-    idx: &SchemaIndex,
-    version: Option<i128>,
-    own_params: &[String],
-) -> Vec<CompletionItem> {
-    const PRIMITIVES: &[&str] = &[
-        "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "varint32", "varint64",
-        "bool", "string",
-    ];
-
-    let mut items: Vec<CompletionItem> = own_params
+    let state = scan(&tokenize_prefix(&text[..offset.min(text.len())]));
+    let (pending, stack) = (&state.pending, &state.stack);
+    let ver = stack.iter().rev().find_map(|f| if let BlockKind::Version(v) = f { Some(*v) } else { None });
+    let own = stack
         .iter()
-        .map(|p| CompletionItem {
-            label: p.clone(),
-            kind: Some(CompletionItemKind::TYPE_PARAMETER),
-            detail: Some("type parameter".into()),
-            ..Default::default()
-        })
-        .collect();
+        .rev()
+        .find_map(|f| if let BlockKind::TypeDef(n) = f { idx.generic_params.get(n).map(Vec::as_slice) } else { None })
+        .unwrap_or(&[]);
 
-    items.extend(PRIMITIVES.iter().map(|p| CompletionItem {
-        label: p.to_string(),
-        kind: Some(CompletionItemKind::TYPE_PARAMETER),
-        ..Default::default()
-    }));
-
-    items.extend(idx.type_like_names_at(version).into_iter().map(|n| {
-        let documentation = type_like_doc(idx, n).and_then(|d| doc_to_documentation(d));
-        match idx.generic_params.get(n) {
-            Some(params) if !params.is_empty() => {
-                generic_instantiation_item(n, params, documentation)
-            }
-            _ => CompletionItem {
-                label: n.to_string(),
-                kind: Some(CompletionItemKind::CLASS),
-                documentation,
-                ..Default::default()
-            },
+    if let Some(items) = default_value_items(pending, idx, ver) {
+        return items;
+    }
+    if let [.., Tok::Ident(name), Tok::Punct('@')] = pending.as_slice() {
+        let is_ext = pending.len() >= 3 && matches!(&pending[pending.len() - 3], Tok::Ident(k) if k == "extends");
+        return if is_ext {
+            idx.declared_versions
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter(|v| ver.is_none_or(|b| **v < b))
+                .map(|v| it(v.to_string(), K::CONSTANT))
+                .collect()
+        } else if idx.import_aliases.contains(name) {
+            let d = format!("version of imported schema `{name}`");
+            idx.import_versions.get(name).into_iter().flatten().map(|v| itd(v.to_string(), K::CONSTANT, &d)).collect()
+        } else {
+            Vec::new()
+        };
+    }
+    if let [.., Tok::Ident(n), Tok::DoubleColon] | [.., Tok::Ident(n), Tok::DoubleColon, Tok::Ident(_)] = pending.as_slice() {
+        if !matches!(idx.decls.get(n), Some(DeclKind::Enum | DeclKind::Union)) {
+            return Vec::new();
         }
-    }));
+        return idx
+            .variants_for(n, ver)
+            .iter()
+            .map(|v| itdoc(v.clone(), K::ENUM_MEMBER, idx.variant_docs.get(&(n.clone(), v.clone()))))
+            .collect();
+    }
+    if let Some(items) = bracket_completions(text, offset, pending, idx, ver, own) {
+        return items;
+    }
+    if matches!(pending.as_slice(), [.., Tok::Ident(k)] | [.., Tok::Ident(k), Tok::Ident(_)] if k == "extends") {
+        return idx.type_like_names_at(ver).into_iter().map(|n| itdoc(n.into(), K::CLASS, idx.decl_docs.get(n))).collect();
+    }
+    if matches!(pending.as_slice(), [.., Tok::Punct(':')] | [.., Tok::Punct(':'), Tok::Ident(_)]) {
+        return type_position_items(idx, ver, own);
+    }
+    if matches!(stack.last(), Some(BlockKind::Diff))
+        && let Some(v) = ver
+    {
+        let owner = stack.iter().rev().find_map(|f| if let BlockKind::TypeDef(n) = f { Some(n.clone()) } else { None });
+        match pending.as_slice() {
+            [] => {
+                return [("+", "add a field/variant"), ("-", "remove a field/variant"), ("~", "rename or retype a field/variant")]
+                    .map(|(op, d)| itd(op.into(), K::OPERATOR, d))
+                    .to_vec();
+            }
+            [Tok::Punct('-' | '~')] | [Tok::Punct('-' | '~'), Tok::Ident(_)] => {
+                let used = state.consumed.last().unwrap();
+                return idx
+                    .fields_before
+                    .get(&(owner.clone(), v))
+                    .into_iter()
+                    .flatten()
+                    .filter(|n| !used.contains(*n))
+                    .map(|n| itdoc(n.clone(), K::FIELD, idx.field_docs.get(&(owner.clone(), n.clone()))))
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    if !pending.is_empty() {
+        return Vec::new();
+    }
+    block_completions(stack.last(), idx)
+}
 
-    items.extend(idx.import_aliases.iter().map(|n| CompletionItem {
-        label: n.clone() + "@",
-        kind: Some(CompletionItemKind::MODULE),
-        detail: Some("imported schema".into()),
-        ..Default::default()
-    }));
+fn bracket_completions(
+    text: &str,
+    offset: usize,
+    pending: &[Tok],
+    idx: &SchemaIndex,
+    ver: Option<i128>,
+    own: &[String],
+) -> Option<Vec<CompletionItem>> {
+    if let Some((oi, '(')) = enclosing_open(pending)
+        && oi > 0
+        && pending[oi - 1] == Tok::Punct(']')
+        && let Some(lb) = matching_open(pending, oi - 1)
+    {
+        let elig = matches!(&pending[lb + 1..oi - 1], [Tok::Ident(n)] if is_delta_eligible_str(n))
+            && !pending[oi + 1..].iter().any(|t| matches!(t, Tok::Ident(s) if s == "delta"));
+        let mut items = if elig {
+            vec![
+                itd("delta".into(), K::KEYWORD, "delta-encode this array (integer elements only)"),
+                sn("delta, size", "delta, $1", K::SNIPPET, Some("fixed-size delta array")),
+            ]
+        } else {
+            Vec::new()
+        };
+        items.extend(psn(&["min", "max"], Some("bounds this array's element count")));
+        return Some(items);
+    }
+    if let Some(colon) = match pending {
+        [.., Tok::Ident(_), Tok::Punct(':')] => Some(pending.len() - 1),
+        [.., Tok::Ident(_), Tok::Punct(':'), Tok::Ident(_)] => Some(pending.len() - 2),
+        _ => None,
+    } && let Some((oi, '(')) = enclosing_open(&pending[..colon])
+        && oi > 0
+        && matches!(&pending[oi - 1], Tok::Ident(n) if idx.decls.get(n) == Some(&DeclKind::Bitset))
+    {
+        return Some(["true", "false"].map(|v| it(v.into(), K::VALUE)).to_vec());
+    }
+    let (oi, br) = enclosing_open(pending)?;
+    let owner = oi.checked_sub(1).and_then(|i| if let Tok::Ident(s) = &pending[i] { Some(s.as_str()) } else { None });
+    let is_ext = oi >= 2 && matches!(&pending[oi - 2], Tok::Ident(k) if k == "extends");
+    match (owner, br) {
+        (Some("vfloat"), '(') => Some(psn(&["min", "max", "step"], None)),
+        (Some(n), '(') if is_primitive(n) && normalize_type(n) != "bool" => Some(psn(&["min", "max"], None)),
+        (Some(n), '(') if idx.decls.get(n) == Some(&DeclKind::Bitset) => {
+            let (used, has_val) = (used_bitset_flags(pending, oi), cursor_already_has_value(text, offset));
+            Some(
+                idx.variants_for(n, ver)
+                    .iter()
+                    .filter(|v| !used.contains(*v))
+                    .map(|v| {
+                        let doc = idx.variant_docs.get(&(n.into(), v.clone()));
+                        if has_val {
+                            itdoc(v.clone(), K::PROPERTY, doc)
+                        } else {
+                            CompletionItem { documentation: doc_opt(doc), ..sn(&format!("{v}:"), &format!("{v}: $0"), K::PROPERTY, None) }
+                        }
+                    })
+                    .collect(),
+            )
+        }
+        (_, '[') => Some(if suffix_has_delta(text, offset) {
+            ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "varint32", "varint64"]
+                .map(|p| it(p.into(), K::TYPE_PARAMETER))
+                .to_vec()
+        } else {
+            type_position_items(idx, ver, own)
+        }),
+        (_, '<') if is_ext => {
+            let mut items = type_position_items(idx, ver, own);
+            items.push(itd("_".into(), K::KEYWORD, "drop this ancestor type parameter"));
+            Some(items)
+        }
+        (_, '<') if matches!(pending.first(), Some(Tok::Ident(k)) if k == "type") => Some(Vec::new()),
+        (_, '<') => Some(type_position_items(idx, ver, own)),
+        _ => None,
+    }
+}
 
-    items.push(CompletionItem {
-        label: "lazy".into(),
-        kind: Some(CompletionItemKind::KEYWORD),
-        ..Default::default()
-    });
-    items.push(CompletionItem {
-        label: "const".into(),
-        kind: Some(CompletionItemKind::KEYWORD),
-        ..Default::default()
-    });
-    items.push(CompletionItem {
-        label: "seekable".into(),
-        kind: Some(CompletionItemKind::KEYWORD),
-        detail: Some(
-            "seekable T — generates seek_<field> accessors that read this field alone".into(),
-        ),
-        ..Default::default()
-    });
-    items.push(CompletionItem {
-        label: "intern".into(),
-        kind: Some(CompletionItemKind::KEYWORD),
-        detail: Some("intern string — dedups repeated values into a shared table".into()),
-        ..Default::default()
-    });
-    items.push(CompletionItem {
-        label: "vfloat(min, max, step)".into(),
-        insert_text: Some("vfloat(min: $1, max: $2, step: $3)".into()),
-        insert_text_format: Some(InsertTextFormat::SNIPPET),
-        kind: Some(CompletionItemKind::SNIPPET),
-        ..Default::default()
-    });
-    items.push(CompletionItem {
-        label: "map<K, V>".into(),
-        insert_text: Some("map<$1, $2>".into()),
-        insert_text_format: Some(InsertTextFormat::SNIPPET),
-        kind: Some(CompletionItemKind::SNIPPET),
-        ..Default::default()
-    });
-    items.push(CompletionItem {
-        label: "box<T>".into(),
-        insert_text: Some("box<$1>".into()),
-        insert_text_format: Some(InsertTextFormat::SNIPPET),
-        kind: Some(CompletionItemKind::SNIPPET),
-        detail: Some("heap indirection, required for self-referencing types".into()),
-        ..Default::default()
-    });
+fn block_completions(top: Option<&BlockKind>, idx: &SchemaIndex) -> Vec<CompletionItem> {
+    match top {
+        Some(BlockKind::Root) => vec![kw("schema", "schema $1 {\n\t$0\n}", "define a new schema")],
+        Some(BlockKind::Schema) => {
+            let n = idx.fields_before.keys().filter_map(|(o, v)| o.is_none().then_some(*v)).max().map_or(1, |v| v + 1);
+            vec![
+                kw(&format!("version {n}"), &format!("version {n} {{\n\t$0\n}}"), &format!("add version {n} block")),
+                kw("import", "import \"$1\" as $2", "import another schema"),
+            ]
+        }
+        Some(BlockKind::Version(v)) => {
+            let mut items: Vec<_> = [
+                ("type", "type $1 {\n\t$0\n}", "define a type"),
+                ("enum", "enum $1 {\n\t$0\n}", "define an enum"),
+                ("union", "union $1 {\n\t$0\n}", "define a union"),
+                ("bitset", "bitset $1 {\n\t$0\n}", "define a bitset"),
+            ]
+            .map(|(l, i, d)| kw(l, i, d))
+            .to_vec();
+            if *v == 1 {
+                items.insert(0, kw("fields", "fields {\n\t$0\n}", "field declarations block"));
+            } else if *v > 1 {
+                items.insert(0, kw("diff", "diff {\n\t$0\n}", "schema diff block"));
+            }
+            items
+        }
+        _ => Vec::new(),
+    }
+}
 
+fn default_value_items(pending: &[Tok], idx: &SchemaIndex, ver: Option<i128>) -> Option<Vec<CompletionItem>> {
+    let eq = match pending {
+        [.., Tok::Punct('=')] => pending.len() - 1,
+        [.., Tok::Punct('='), Tok::Ident(_) | Tok::Number(_)] => pending.len() - 2,
+        _ => return None,
+    };
+    let mut depth = 0i32;
+    let colon = (0..eq).rev().find(|&i| match pending[i] {
+        Tok::Punct(')' | ']' | '>') => {
+            depth += 1;
+            false
+        }
+        Tok::Punct('(' | '[' | '<') => {
+            depth -= 1;
+            false
+        }
+        Tok::Punct(':') if depth == 0 => true,
+        _ => false,
+    })?;
+    let mut toks = &pending[colon + 1..eq];
+    while let Some(Tok::Ident(k)) = toks.first()
+        && matches!(k.as_str(), "const" | "lazy" | "seekable")
+    {
+        toks = &toks[1..];
+    }
+    match toks.first()? {
+        Tok::Punct('[') => Some(vec![sn("[]", "[$0]", K::VALUE, None)]),
+        Tok::Ident(n) => match n.as_str() {
+            "bool" => Some(["true", "false"].map(|v| it(v.into(), K::VALUE)).to_vec()),
+            "string" => Some(vec![sn("\"\"", "\"$0\"", K::VALUE, None)]),
+            "map" => Some(vec![sn("{}", "{$0}", K::VALUE, None)]),
+            "vfloat" => {
+                let v = toks
+                    .windows(3)
+                    .find_map(|w| match w {
+                        [Tok::Ident(k), Tok::Punct(':'), Tok::Number(n)] if k == "min" => Some(n.clone()),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| "0.0".into());
+                Some(vec![CompletionItem { insert_text: Some(v.clone()), ..itd(v, K::VALUE, "min value") }])
+            }
+            _ if idx.decls.get(n) == Some(&DeclKind::Enum) => Some(
+                idx.variants_for(n, ver)
+                    .iter()
+                    .map(|v| itdoc(format!("{n}::{v}"), K::ENUM_MEMBER, idx.variant_docs.get(&(n.clone(), v.clone()))))
+                    .collect(),
+            ),
+            _ if idx.decls.get(n) == Some(&DeclKind::Bitset) => Some(vec![
+                itd("0".into(), K::VALUE, "no flags set"),
+                sn(&format!("{n}(...)"), &format!("{n}($1: $2)"), K::SNIPPET, Some("bitset literal")),
+            ]),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn it(label: String, kind: K) -> CompletionItem {
+    CompletionItem { label, kind: Some(kind), ..Default::default() }
+}
+fn itd(label: String, kind: K, detail: &str) -> CompletionItem {
+    CompletionItem { detail: Some(detail.into()), ..it(label, kind) }
+}
+fn itdoc(label: String, kind: K, doc: Option<&Vec<String>>) -> CompletionItem {
+    CompletionItem { documentation: doc_opt(doc), ..it(label, kind) }
+}
+fn sn(label: &str, insert: &str, kind: K, detail: Option<&str>) -> CompletionItem {
+    CompletionItem {
+        insert_text: Some(insert.into()),
+        insert_text_format: Some(InsertTextFormat::SNIPPET),
+        detail: detail.map(str::to_string),
+        ..it(label.into(), kind)
+    }
+}
+fn kw(label: &str, insert: &str, detail: &str) -> CompletionItem {
+    sn(label, insert, K::KEYWORD, Some(detail))
+}
+fn psn(names: &[&str], detail: Option<&str>) -> Vec<CompletionItem> {
+    names.iter().map(|p| sn(&format!("{p}:"), &format!("{p}: $0"), K::PROPERTY, detail)).collect()
+}
+fn doc_opt(doc: Option<&Vec<String>>) -> Option<Documentation> {
+    doc.filter(|d| !d.is_empty()).map(|d| Documentation::MarkupContent(MarkupContent { kind: MarkupKind::Markdown, value: d.join("\n") }))
+}
+
+fn type_position_items(idx: &SchemaIndex, ver: Option<i128>, own: &[String]) -> Vec<CompletionItem> {
+    const PRIMS: &[&str] = &["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "varint32", "varint64", "bool", "string"];
+    let mut items: Vec<_> = own
+        .iter()
+        .map(|p| itd(p.clone(), K::TYPE_PARAMETER, "type parameter"))
+        .chain(PRIMS.iter().map(|p| it((*p).into(), K::TYPE_PARAMETER)))
+        .chain(idx.type_like_names_at(ver).into_iter().map(|n| {
+            let doc = idx.decl_docs.get(n);
+            match idx.generic_params.get(n) {
+                Some(ps) if !ps.is_empty() => {
+                    let ph = (1..=ps.len()).map(|i| format!("${i}")).collect::<Vec<_>>().join(", ");
+                    CompletionItem {
+                        documentation: doc_opt(doc),
+                        ..sn(&format!("{n}<{}>", ps.join(", ")), &format!("{n}<{ph}>"), K::SNIPPET, Some("generic type"))
+                    }
+                }
+                _ => itdoc(n.into(), K::CLASS, doc),
+            }
+        }))
+        .chain(idx.import_aliases.iter().map(|n| itd(format!("{n}@"), K::MODULE, "imported schema")))
+        .collect();
+    items.extend([
+        it("lazy".into(), K::KEYWORD),
+        it("const".into(), K::KEYWORD),
+        itd("seekable".into(), K::KEYWORD, "seekable T — generates seek_<field> accessors that read this field alone"),
+        itd("intern".into(), K::KEYWORD, "intern string — dedups repeated values into a shared table"),
+        sn("vfloat(min, max, step)", "vfloat(min: $1, max: $2, step: $3)", K::SNIPPET, None),
+        sn("map<K, V>", "map<$1, $2>", K::SNIPPET, None),
+        sn("box<T>", "box<$1>", K::SNIPPET, Some("heap indirection, required for self-referencing types")),
+    ]);
     items
 }
 
-// primitives except bool take (min:, max:); arrays/maps use array_suffix_info instead since their constraint sits after `]`, not a name
-fn is_constrainable_scalar(name: &str) -> bool {
-    is_primitive(name) && normalize_type(name) != "bool"
-}
-
-#[derive(Debug, Clone)]
-enum ArrayElement {
-    Scalar(String),
-    Other,
-}
-
-struct ArraySuffixInfo {
-    element: ArrayElement,
-    already_has_delta: bool,
-}
-
-// detects `[T](...)` with cursor in the parens; returns the element type for delta-eligibility plus whether `delta` is already typed
-fn array_suffix_info(pending: &[Tok]) -> Option<ArraySuffixInfo> {
-    let mut open_stack: Vec<(usize, char)> = Vec::new();
-    for (i, tok) in pending.iter().enumerate() {
-        match tok {
-            Tok::Punct(c @ ('(' | '[' | '<')) => open_stack.push((i, *c)),
-            Tok::Punct(')' | ']' | '>') => {
-                open_stack.pop();
-            }
-            _ => {}
-        }
-    }
-    let &(open_paren_idx, bracket) = open_stack.last()?;
-    if bracket != '(' || open_paren_idx == 0 {
-        return None;
-    }
-    if !matches!(&pending[open_paren_idx - 1], Tok::Punct(']')) {
-        return None;
-    }
-
-    let mut depth = 0i32;
-    let mut open_bracket_idx = None;
-    for i in (0..open_paren_idx).rev() {
-        match &pending[i] {
-            Tok::Punct(']') => depth += 1,
-            Tok::Punct('[') => {
-                depth -= 1;
-                if depth == 0 {
-                    open_bracket_idx = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
-    let open_bracket_idx = open_bracket_idx?;
-
-    let element = match &pending[open_bracket_idx + 1..open_paren_idx - 1] {
-        [Tok::Ident(name)] => ArrayElement::Scalar(name.clone()),
-        _ => ArrayElement::Other, // tuple, map, nested array, etc. — never delta-eligible
-    };
-
-    let already_has_delta = pending[open_paren_idx + 1..]
-        .iter()
-        .any(|t| matches!(t, Tok::Ident(s) if s == "delta"));
-
-    Some(ArraySuffixInfo {
-        element,
-        already_has_delta,
-    })
-}
-
-#[derive(Debug, Clone)]
-enum DefaultKind {
-    Bool,
-    Str,
-    Array,
-    Map,
-    Enum(String, Option<i128>),
-    Bitset(String),
-    VFloat(Option<String>), // Some(min) when extractable
-}
-
-// tokens between the field's `:` and the `=` it's defaulting, when the cursor sits right after that `=`
-fn type_tokens_before_default(pending: &[Tok]) -> Option<&[Tok]> {
-    let eq_idx = if matches!(pending.last(), Some(Tok::Punct('='))) {
-        pending.len() - 1
-    } else if pending.len() >= 2
-        && matches!(pending[pending.len() - 1], Tok::Ident(_) | Tok::Number(_))
-        && matches!(pending[pending.len() - 2], Tok::Punct('='))
-    {
-        pending.len() - 2
-    } else {
-        return None;
-    };
-
-    let mut depth = 0i32;
-    let mut colon_idx = None;
-    for i in (0..eq_idx).rev() {
-        match &pending[i] {
-            Tok::Punct(')' | ']' | '>') => depth += 1,
-            Tok::Punct('(' | '[' | '<') => depth -= 1,
-            Tok::Punct(':') if depth == 0 => {
-                colon_idx = Some(i);
-                break;
-            }
-            _ => {}
-        }
-    }
-    Some(&pending[colon_idx? + 1..eq_idx])
-}
-
-fn extract_vfloat_min(tokens: &[Tok]) -> Option<String> {
-    tokens.windows(3).find_map(|w| match w {
-        [Tok::Ident(k), Tok::Punct(':'), Tok::Number(v)] if k == "min" => Some(v.clone()),
-        _ => None,
-    })
-}
-
-fn classify_default_type(
-    tokens: &[Tok],
-    idx: &SchemaIndex,
-    version: Option<i128>,
-) -> Option<DefaultKind> {
-    let mut tokens = tokens;
-    while let Some(Tok::Ident(k)) = tokens.first() {
-        if k == "const" || k == "lazy" || k == "seekable" {
-            tokens = &tokens[1..];
-        } else {
-            break;
-        }
-    }
-
-    match tokens.first()? {
-        Tok::Punct('[') => return Some(DefaultKind::Array),
-        Tok::Ident(name) => match name.as_str() {
-            "bool" => return Some(DefaultKind::Bool),
-            "string" => return Some(DefaultKind::Str),
-            "map" => return Some(DefaultKind::Map),
-            "vfloat" => return Some(DefaultKind::VFloat(extract_vfloat_min(tokens))),
-            _ if idx.enum_names.contains(name) => {
-                return Some(DefaultKind::Enum(name.clone(), version));
-            }
-            _ if idx.bitset_names.contains(name) => return Some(DefaultKind::Bitset(name.clone())),
-            _ => {}
-        },
-        _ => {}
-    }
-    None
-}
-
-// true if cursor sits right after `Flag:` inside a known bitset's `Name(...)` literal
-fn bitset_literal_value_info(pending: &[Tok], idx: &SchemaIndex) -> Option<String> {
-    let n = pending.len();
-    let colon_idx = if n >= 2 && matches!(pending[n - 1], Tok::Punct(':')) {
-        n - 1
-    } else if n >= 3
-        && matches!(pending[n - 1], Tok::Ident(_))
-        && matches!(pending[n - 2], Tok::Punct(':'))
-    {
-        n - 2
-    } else {
-        return None;
-    };
-    if colon_idx == 0 || !matches!(pending[colon_idx - 1], Tok::Ident(_)) {
-        return None;
-    }
-
-    let mut open_stack: Vec<(usize, char)> = Vec::new();
-    for (i, tok) in pending[..colon_idx].iter().enumerate() {
-        match tok {
-            Tok::Punct(c @ ('(' | '[' | '<')) => open_stack.push((i, *c)),
-            Tok::Punct(')' | ']' | '>') => {
-                open_stack.pop();
-            }
-            _ => {}
-        }
-    }
-    let &(open_idx, bracket) = open_stack.last()?;
-    if bracket != '(' || open_idx == 0 {
-        return None;
-    }
-
-    match &pending[open_idx - 1] {
-        Tok::Ident(name) if idx.bitset_names.contains(name) => Some(name.clone()),
-        _ => None,
-    }
-}
-
-// true if, past any identifier chars still sitting after the cursor (e.g. a selected word not yet replaced) and whitespace, the next char is `:`
 fn cursor_already_has_value(text: &str, offset: usize) -> bool {
-    let bytes = text.as_bytes();
-    let mut i = offset;
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-        if c.is_alphanumeric() || c == '_' {
-            i += 1;
-        } else {
-            break;
-        }
-    }
-    while i < bytes.len() && (bytes[i] as char).is_whitespace() {
-        i += 1;
-    }
-    i < bytes.len() && bytes[i] as char == ':'
+    text.get(offset..).is_some_and(|s| s.trim_start_matches(|c: char| c.is_alphanumeric() || c == '_').trim_start().starts_with(':'))
 }
 
-fn find_enclosing_open_paren(pending: &[Tok]) -> Option<usize> {
-    let mut depth = 0i32;
-    for i in (0..pending.len()).rev() {
-        match &pending[i] {
-            Tok::Punct(')' | ']' | '>') => depth += 1,
-            Tok::Punct('(' | '[' | '<') => {
-                if depth == 0 {
-                    return Some(i);
-                }
-                depth -= 1;
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-// flag names already assigned between the open paren and cursor; the entry being typed is excluded since its colon+value lies past the cursor
 fn used_bitset_flags(pending: &[Tok], open_idx: usize) -> HashSet<String> {
-    let mut used = HashSet::new();
-    let mut i = open_idx + 1;
+    let (mut used, mut i) = (HashSet::new(), open_idx + 1);
     while i + 2 < pending.len() {
-        if let (Tok::Ident(name), Tok::Punct(':'), Tok::Ident(_)) =
-            (&pending[i], &pending[i + 1], &pending[i + 2])
-        {
-            used.insert(name.clone());
-            i += 3;
-            if matches!(pending.get(i), Some(Tok::Punct(','))) {
-                i += 1;
-            }
-            continue;
+        if let [Tok::Ident(n), Tok::Punct(':'), Tok::Ident(_)] = &pending[i..i + 3] {
+            used.insert(n.clone());
+            i += 3 + usize::from(pending.get(i + 3) == Some(&Tok::Punct(',')));
+        } else {
+            i += 1;
         }
-        i += 1;
     }
     used
 }
 
-fn import_path_ctx(text: &str, offset: usize) -> Option<Ctx> {
+fn import_path_parts(text: &str, offset: usize) -> Option<(String, String)> {
     let prefix = &text[..offset.min(text.len())];
-    let bytes = prefix.as_bytes();
-
-    let mut i = 0;
-    let mut open_quote_idx: Option<usize> = None;
-    let mut last_ident: Option<&str> = None;
-
-    while i < bytes.len() {
-        let c = bytes[i] as char;
-
-        if open_quote_idx.is_none() && c == '/' && bytes.get(i + 1) == Some(&b'/') {
-            while i < bytes.len() && bytes[i] != b'\n' {
+    let (b, mut i, mut open_q, mut last) = (prefix.as_bytes(), 0, None, None);
+    while i < b.len() {
+        let c = b[i] as char;
+        if open_q.is_none() && c == '/' && b.get(i + 1) == Some(&b'/') {
+            while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
-            continue;
-        }
-
-        if c == '"' {
-            open_quote_idx = match open_quote_idx {
-                None => Some(i),
-                Some(_) => None,
-            };
+        } else if c == '"' {
+            open_q = open_q.is_none().then_some(i);
             i += 1;
-            continue;
-        }
-
-        if open_quote_idx.is_some() {
-            if c == '\\' {
-                i += 2;
-            } else {
+        } else if open_q.is_some() {
+            i += 1 + usize::from(c == '\\');
+        } else if c.is_alphabetic() || c == '_' {
+            let s = i;
+            while i < b.len() && ((b[i] as char) == '_' || (b[i] as char).is_alphanumeric()) {
                 i += 1;
             }
-            continue;
-        }
-
-        if c.is_alphabetic() || c == '_' {
-            let start = i;
-            while i < bytes.len()
-                && ((bytes[i] as char) == '_' || (bytes[i] as char).is_alphanumeric())
-            {
-                i += 1;
+            last = Some(&prefix[s..i]);
+        } else {
+            if !c.is_whitespace() {
+                last = None;
             }
-            last_ident = Some(&prefix[start..i]);
-            continue;
+            i += 1;
         }
-
-        if !c.is_whitespace() {
-            last_ident = None;
-        }
-        i += 1;
     }
-
-    let open_idx = open_quote_idx?;
-    if last_ident != Some("import") {
-        return None;
-    }
-
-    let typed = &prefix[open_idx + 1..];
-    let (dir_prefix, partial) = match typed.rfind('/') {
-        Some(i) => (typed[..=i].to_string(), typed[i + 1..].to_string()),
-        None => (String::new(), typed.to_string()),
-    };
-
-    Some(Ctx::ImportPath {
-        dir_prefix,
-        partial,
+    let typed = (last == Some("import")).then_some(&prefix[open_q? + 1..])?;
+    Some(match typed.rfind('/') {
+        Some(k) => (typed[..=k].into(), typed[k + 1..].into()),
+        None => (String::new(), typed.into()),
     })
 }
 
-fn import_path_completions(
-    schema_path: &Path,
-    dir_prefix: &str,
-    partial: &str,
-) -> Vec<CompletionItem> {
-    let Some(schema_dir) = schema_path.parent() else {
+fn import_path_completions(schema_path: &Path, dir: &str, partial: &str) -> Vec<CompletionItem> {
+    let Ok(entries) = schema_path.parent().map(|d| fs::read_dir(d.join(dir))).transpose() else {
         return Vec::new();
     };
-    let search_dir = schema_dir.join(dir_prefix);
-
-    let Ok(entries) = fs::read_dir(&search_dir) else {
-        return Vec::new();
-    };
-    let partial_lower = partial.to_lowercase(); // Windows paths are case-insensitive
-
-    let mut items: Vec<CompletionItem> = entries
+    let lower = partial.to_lowercase();
+    let mut items: Vec<_> = entries
+        .into_iter()
         .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.starts_with('.') {
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') || !name.to_lowercase().starts_with(&lower) {
                 return None;
             }
-            if !name.to_lowercase().starts_with(&partial_lower) {
-                return None;
-            }
-            let file_type = entry.file_type().ok()?;
-
-            if file_type.is_dir() {
-                Some(CompletionItem {
-                    label: format!("{name}/"),
-                    insert_text: Some(format!("{name}/")),
-                    kind: Some(CompletionItemKind::FOLDER),
-                    ..Default::default()
-                })
+            let (label, kind) = if e.file_type().ok()?.is_dir() {
+                (format!("{name}/"), K::FOLDER)
             } else if name.ends_with(".pojoc") {
-                Some(CompletionItem {
-                    label: name.clone(),
-                    insert_text: Some(name),
-                    kind: Some(CompletionItemKind::FILE),
-                    ..Default::default()
-                })
+                (name, K::FILE)
             } else {
-                None
-            }
+                return None;
+            };
+            Some(CompletionItem { insert_text: Some(label.clone()), ..it(label, kind) })
         })
         .collect();
-
     items.sort_by(|a, b| a.label.cmp(&b.label));
     items
 }
 
 fn suffix_has_delta(text: &str, offset: usize) -> bool {
     let rest = &text[offset.min(text.len())..];
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-
-    // skip past the closing `]`, respecting nested brackets
-    let mut depth = 0i32;
-    while i < bytes.len() {
-        match bytes[i] as char {
-            '[' => depth += 1,
-            ']' => {
-                if depth == 0 {
-                    i += 1;
-                    break;
-                }
-                depth -= 1;
+    let (b, mut i, mut depth) = (rest.as_bytes(), 0, 0i32);
+    while i < b.len() {
+        match b[i] {
+            b'[' => depth += 1,
+            b']' if depth == 0 => {
+                i += 1;
+                break;
             }
+            b']' => depth -= 1,
             _ => {}
         }
         i += 1;
     }
-
-    // skip whitespace
-    while i < bytes.len() && (bytes[i] as char).is_whitespace() {
+    while i < b.len() && (b[i] as char).is_whitespace() {
         i += 1;
     }
-
-    // must be followed by `(`
-    if i >= bytes.len() || bytes[i] as char != '(' {
+    if b.get(i) != Some(&b'(') {
         return false;
     }
     i += 1;
-
-    // find matching `)`, collect inner slice
-    let inner_start = i;
-    let mut depth = 0i32;
-    while i < bytes.len() {
-        match bytes[i] as char {
-            '(' => depth += 1,
-            ')' => {
-                if depth == 0 {
-                    break;
-                }
-                depth -= 1;
-            }
+    let start = i;
+    depth = 0;
+    while i < b.len() {
+        match b[i] {
+            b'(' => depth += 1,
+            b')' if depth == 0 => break,
+            b')' => depth -= 1,
             _ => {}
         }
         i += 1;
     }
-
-    // look for a `delta` identifier token in there
-    tokenize_prefix(&rest[inner_start..i])
-        .iter()
-        .any(|t| matches!(t, Tok::Ident(s) if s == "delta"))
+    tokenize_prefix(&rest[start..i]).iter().any(|t| matches!(t, Tok::Ident(s) if s == "delta"))
 }
 
 pub(crate) fn cursor_in_line_comment(text: &str, offset: usize) -> bool {
     let prefix = &text[..offset.min(text.len())];
-    let line_start = prefix.rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let line = &prefix[line_start..];
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    let mut in_string = false;
-    while i < bytes.len() {
-        match bytes[i] as char {
-            '\\' if in_string => i += 1, // skip escaped char
-            '"' => in_string = !in_string,
-            '/' if !in_string && bytes.get(i + 1) == Some(&b'/') => return true,
+    let b = &prefix.as_bytes()[prefix.rfind('\n').map_or(0, |i| i + 1)..];
+    let (mut i, mut in_str) = (0, false);
+    while i < b.len() {
+        match b[i] {
+            b'\\' if in_str => i += 1,
+            b'"' => in_str = !in_str,
+            b'/' if !in_str && b.get(i + 1) == Some(&b'/') => return true,
             _ => {}
         }
         i += 1;
@@ -1882,6 +834,7 @@ pub(crate) fn cursor_in_line_comment(text: &str, offset: usize) -> bool {
     false
 }
 
+#[rustfmt::skip]
 #[cfg(test)]
 mod tests {
     use super::*;
