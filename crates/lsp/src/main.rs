@@ -1,177 +1,80 @@
 mod completion;
+mod definition;
 mod hover;
 
 use crate::completion::{SchemaIndex, completions_for_position};
+use crate::definition::{DefIndex, definition_for_position, document_links_for_doc};
 use crate::hover::hover_for_position;
 use lsp_server::*;
 use lsp_types::*;
-use pojoc_build::schema::analyzer::SchemaAnalyzer;
-use pojoc_build::schema::ir::ir_types::ResolvedSchema;
-use pojoc_build::schema::{
-    AnalysisError, ImportOrchestrator, IndexableError, Lexer, LineIndex, ParseError, Parser,
-    Position as SchemaPosition, SchemaAst, SchemaError, SchemaWarning, Span,
+use pojoc_compiler::schema::analyzer::SchemaAnalyzer;
+use pojoc_compiler::schema::ir::ir_types::ResolvedSchema;
+use pojoc_compiler::schema::{
+    AnalysisError, ImportOrchestrator, IndexableError, Lexer, LineIndex, ParseError, Parser, Position as SchemaPosition, SchemaAst,
+    SchemaError, Span,
 };
 use std::collections::HashMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
-struct DocStore {
-    docs: HashMap<Uri, String>,
-    last_good_ast: HashMap<Uri, SchemaAst>,
-    last_resolved: HashMap<Uri, ResolvedSchema>,
-    import_versions: HashMap<Uri, HashMap<String, Vec<i128>>>,
+type DynResult<T = ()> = Result<T, Box<dyn Error + Send + Sync>>;
+
+#[derive(Default)]
+pub(crate) struct DocumentState {
+    text: String,
+    index: SchemaIndex,
+    pub(crate) defs: DefIndex,
+    last_resolved: Option<ResolvedSchema>,
 }
 
-impl DocStore {
-    fn new() -> Self {
-        Self {
-            docs: HashMap::new(),
-            last_good_ast: HashMap::new(),
-            last_resolved: HashMap::new(),
-            import_versions: HashMap::new(),
-        }
-    }
-    fn set(&mut self, uri: Uri, text: String) {
-        self.docs.insert(uri, text);
-    }
-}
-
-fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
-    let (connection, io_threads) = Connection::stdio();
-
-    let server_capabilities = serde_json::to_value(ServerCapabilities {
+fn main() -> DynResult {
+    let (conn, io_threads) = Connection::stdio();
+    let init_params = conn.initialize(serde_json::to_value(ServerCapabilities {
         text_document_sync: Some(TextDocumentSyncCapability::Kind(TextDocumentSyncKind::FULL)),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
+        definition_provider: Some(OneOf::Left(true)),
+        document_link_provider: Some(DocumentLinkOptions { resolve_provider: Some(false), work_done_progress_options: Default::default() }),
         completion_provider: Some(CompletionOptions {
-            trigger_characters: Some(vec![
-                ":".into(),
-                "@".into(),
-                "<".into(),
-                "[".into(),
-                "(".into(),
-                "-".into(),
-                "~".into(),
-                ",".into(),
-                "=".into(),
-                " ".into(),
-            ]),
+            trigger_characters: Some([":", "@", "<", "[", "(", "-", "~", ",", "=", " "].map(String::from).to_vec()),
             ..Default::default()
         }),
         ..Default::default()
-    })?;
-
-    let _initialization_params = connection.initialize(server_capabilities)?;
-    let mut store = DocStore::new();
-
-    for msg in &connection.receiver {
+    })?)?;
+    let supports_definition_link = serde_json::from_value::<InitializeParams>(init_params)
+        .ok()
+        .and_then(|p| p.capabilities.text_document?.definition?.link_support)
+        .unwrap_or(false);
+    let mut docs: HashMap<String, DocumentState> = HashMap::new();
+    for msg in &conn.receiver {
         match msg {
             Message::Request(req) => {
-                if connection.handle_shutdown(&req)? {
+                if conn.handle_shutdown(&req)? {
                     break;
                 }
-                if req.method == "textDocument/completion" {
-                    let items = (|| -> Option<Vec<CompletionItem>> {
-                        let params: CompletionParams =
-                            serde_json::from_value(req.params.clone()).ok()?;
-                        let uri = &params.text_document_position.text_document.uri;
-                        let pos = params.text_document_position.position;
-                        let text = store.docs.get(uri)?;
-                        let offset = position_to_offset(text, pos);
-
-                        let mut idx = store
-                            .last_good_ast
-                            .get(uri)
-                            .map(SchemaIndex::build)
-                            .unwrap_or_default();
-                        if let Some(versions) = store.import_versions.get(uri) {
-                            idx.import_versions = versions.clone();
-                        }
-
-                        let schema_path = uri_to_path(uri);
-                        Some(completions_for_position(
-                            text,
-                            offset,
-                            &idx,
-                            schema_path.as_deref(),
-                        ))
-                    })()
-                    .unwrap_or_default();
-
-                    let result = serde_json::to_value(CompletionResponse::Array(items))?;
-                    connection.sender.send(Message::Response(Response {
-                        id: req.id,
-                        response_result: Ok(result),
-                    }))?;
-                } else if req.method == "textDocument/hover" {
-                    let hover = (|| -> Option<Hover> {
-                        let params: HoverParams =
-                            serde_json::from_value(req.params.clone()).ok()?;
-                        let uri = &params.text_document_position_params.text_document.uri;
-                        let pos = params.text_document_position_params.position;
-                        let text = store.docs.get(uri)?;
-                        let offset = position_to_offset(text, pos);
-
-                        let idx = store
-                            .last_good_ast
-                            .get(uri)
-                            .map(SchemaIndex::build)
-                            .unwrap_or_default();
-                        let resolved = store.last_resolved.get(uri);
-
-                        let (markdown, start, end) =
-                            hover_for_position(text, offset, &idx, resolved)?;
-                        let line_index = LineIndex::new(text);
-                        Some(Hover {
-                            contents: HoverContents::Markup(MarkupContent {
-                                kind: MarkupKind::Markdown,
-                                value: markdown,
-                            }),
-                            range: Some(Range {
-                                start: to_lsp_position(line_index.position(text, start)),
-                                end: to_lsp_position(line_index.position(text, end)),
-                            }),
-                        })
-                    })();
-
-                    let result = serde_json::to_value(hover)?;
-                    connection.sender.send(Message::Response(Response {
-                        id: req.id,
-                        response_result: Ok(result),
-                    }))?;
-                }
+                conn.sender.send(Message::Response(handle_request(req, &docs, supports_definition_link)?))?;
             }
-            Message::Notification(notif) => match notif.method.as_str() {
-                "textDocument/didOpen" => {
-                    match serde_json::from_value::<DidOpenTextDocumentParams>(notif.params) {
-                        Ok(params) => {
-                            let uri = params.text_document.uri;
-                            let text = params.text_document.text;
-                            if let Err(e) = handle_text_update(&mut store, uri, text, &connection) {
-                                eprintln!("failed to handle didOpen: {e}");
-                            }
+            Message::Notification(n) => match n.method.as_str() {
+                "textDocument/didOpen" => match serde_json::from_value::<DidOpenTextDocumentParams>(n.params) {
+                    Ok(p) => {
+                        if let Err(e) = handle_text_update(&mut docs, p.text_document.uri, p.text_document.text, &conn) {
+                            eprintln!("failed to handle didOpen: {e}");
                         }
-                        Err(e) => eprintln!("malformed didOpen params: {e}"),
                     }
-                }
-                "textDocument/didChange" => {
-                    match serde_json::from_value::<DidChangeTextDocumentParams>(notif.params) {
-                        Ok(params) => {
-                            let uri = params.text_document.uri;
-                            if let Some(change) = params.content_changes.into_iter().last()
-                                && let Err(e) =
-                                    handle_text_update(&mut store, uri, change.text, &connection)
-                            {
-                                eprintln!("failed to handle didChange: {e}");
-                            }
+                    Err(e) => eprintln!("malformed didOpen params: {e}"),
+                },
+                "textDocument/didChange" => match serde_json::from_value::<DidChangeTextDocumentParams>(n.params) {
+                    Ok(p) => {
+                        if let Some(c) = p.content_changes.into_iter().last()
+                            && let Err(e) = handle_text_update(&mut docs, p.text_document.uri, c.text, &conn)
+                        {
+                            eprintln!("failed to handle didChange: {e}");
                         }
-                        Err(e) => eprintln!("malformed didChange params: {e}"),
                     }
-                }
+                    Err(e) => eprintln!("malformed didChange params: {e}"),
+                },
                 "textDocument/didClose" => {
-                    if let Ok(params) =
-                        serde_json::from_value::<DidCloseTextDocumentParams>(notif.params)
-                    {
-                        store.docs.remove(&params.text_document.uri);
+                    if let Ok(p) = serde_json::from_value::<DidCloseTextDocumentParams>(n.params) {
+                        docs.remove(p.text_document.uri.as_str());
                     }
                 }
                 _ => {}
@@ -179,189 +82,191 @@ fn main() -> Result<(), Box<dyn Error + Send + Sync>> {
             Message::Response(_) => {}
         }
     }
-
     io_threads.join()?;
     Ok(())
 }
 
-fn publish_diagnostics(
-    connection: &Connection,
-    uri: Uri,
-    diagnostics: Vec<Diagnostic>,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
-    let params = PublishDiagnosticsParams {
-        uri,
-        diagnostics,
-        version: None,
+fn handle_request(req: Request, docs: &HashMap<String, DocumentState>, supports_definition_link: bool) -> DynResult<Response> {
+    let result = match req.method.as_str() {
+        "textDocument/completion" => {
+            let items = serde_json::from_value::<CompletionParams>(req.params)
+                .ok()
+                .and_then(|p| {
+                    let uri = &p.text_document_position.text_document.uri;
+                    let doc = docs.get(uri.as_str())?;
+                    Some(completions_for_position(
+                        &doc.text,
+                        position_to_offset(&doc.text, p.text_document_position.position),
+                        &doc.index,
+                        uri_to_path(uri).as_deref(),
+                    ))
+                })
+                .unwrap_or_default();
+            serde_json::to_value(CompletionResponse::Array(items))?
+        }
+        "textDocument/definition" => {
+            let def = serde_json::from_value::<GotoDefinitionParams>(req.params).ok().and_then(|p| {
+                let pos = p.text_document_position_params;
+                let doc = docs.get(pos.text_document.uri.as_str())?;
+                let target = definition_for_position(
+                    &pos.text_document.uri,
+                    &doc.text,
+                    position_to_offset(&doc.text, pos.position),
+                    &doc.defs,
+                    docs,
+                )?;
+                Some(if supports_definition_link {
+                    GotoDefinitionResponse::Link(vec![LocationLink {
+                        origin_selection_range: Some(target.origin_range),
+                        target_uri: target.uri,
+                        target_range: target.range.full,
+                        target_selection_range: target.range.selection,
+                    }])
+                } else {
+                    GotoDefinitionResponse::Scalar(Location { uri: target.uri, range: target.range.selection })
+                })
+            });
+            serde_json::to_value(def)?
+        }
+        "textDocument/documentLink" => {
+            let links = serde_json::from_value::<DocumentLinkParams>(req.params)
+                .ok()
+                .and_then(|p| {
+                    let doc = docs.get(p.text_document.uri.as_str())?;
+                    Some(document_links_for_doc(&p.text_document.uri, &doc.defs, docs))
+                })
+                .unwrap_or_default();
+            serde_json::to_value(links)?
+        }
+        "textDocument/hover" => {
+            let hover = serde_json::from_value::<HoverParams>(req.params).ok().and_then(|p| {
+                let pos = p.text_document_position_params;
+                let doc = docs.get(pos.text_document.uri.as_str())?;
+                let (value, start, end) =
+                    hover_for_position(&doc.text, position_to_offset(&doc.text, pos.position), &doc.index, doc.last_resolved.as_ref())?;
+                let li = LineIndex::new(&doc.text);
+                Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent { kind: MarkupKind::Markdown, value }),
+                    range: Some(Range { start: to_lsp_pos(li.position(&doc.text, start)), end: to_lsp_pos(li.position(&doc.text, end)) }),
+                })
+            });
+            serde_json::to_value(hover)?
+        }
+        other => {
+            return Ok(Response::new_err(req.id, ErrorCode::MethodNotFound as i32, format!("unhandled method: {other}")));
+        }
     };
-    connection
-        .sender
-        .send(Message::Notification(Notification::new(
-            "textDocument/publishDiagnostics".to_string(),
-            params,
-        )))?;
-    Ok(())
+    Ok(Response { id: req.id, response_result: Ok(result) })
 }
 
-fn error_to_diagnostic(err: &SchemaError, text: &str, line_index: &LineIndex) -> Diagnostic {
-    let span = extract_span(err, text);
+fn diag(text: &str, li: &LineIndex, span: Span, severity: DiagnosticSeverity, message: String) -> Diagnostic {
     Diagnostic {
-        range: span_to_range(text, span, line_index),
-        severity: Some(DiagnosticSeverity::ERROR),
-        message: err.to_string(),
+        range: Range { start: to_lsp_pos(li.position(text, span.start)), end: to_lsp_pos(li.position(text, span.end)) },
+        severity: Some(severity),
+        message,
         ..Default::default()
     }
 }
 
-fn warning_to_diagnostic(w: &SchemaWarning, text: &str, line_index: &LineIndex) -> Diagnostic {
-    Diagnostic {
-        range: span_to_range(text, w.span(), line_index),
-        severity: Some(DiagnosticSeverity::WARNING),
-        message: w.to_string(),
-        ..Default::default()
-    }
-}
-
-fn extract_span(err: &SchemaError, text: &str) -> Span {
+fn err_span(err: &SchemaError, text: &str) -> Span {
     match err {
         SchemaError::Lex(e) => e.span(),
-        SchemaError::Parse(ParseError::UnexpectedEof) => {
-            let end = text.len();
-            Span::new(end, end)
-        }
+        SchemaError::Parse(ParseError::UnexpectedEof) => Span::new(text.len(), text.len()),
         SchemaError::Parse(e) => e.span(),
         SchemaError::Analysis(e) => e.span(),
         SchemaError::Load(e) => e.span(),
     }
 }
 
-fn span_to_range(text: &str, span: Span, line_index: &LineIndex) -> Range {
-    Range {
-        start: to_lsp_position(line_index.position(text, span.start)),
-        end: to_lsp_position(line_index.position(text, span.end)),
-    }
+pub(crate) fn to_lsp_pos(p: SchemaPosition) -> Position {
+    Position { line: p.line, character: p.character }
 }
 
-fn to_lsp_position(pos: SchemaPosition) -> Position {
-    Position {
-        line: pos.line,
-        character: pos.character,
-    }
-}
-
-#[allow(clippy::result_large_err)]
-fn parse_ast(source: &str) -> Result<SchemaAst, SchemaError> {
-    let tokens = Lexer::new(source).tokenize()?;
-    Parser::new(tokens)
-        .parse_schema()
-        .map_err(SchemaError::from)
-}
-
-#[allow(clippy::result_large_err)]
-fn analyze(
-    ast: &SchemaAst,
-    own_path: &Path,
-    store: &mut DocStore,
-    uri: &Uri,
-) -> Result<ResolvedSchema, SchemaError> {
-    let mut orchestrator = ImportOrchestrator::new();
-    let imports = orchestrator.resolve_imports_for(ast, own_path)?;
-
-    let import_versions: HashMap<String, Vec<i128>> = imports
-        .iter()
-        .map(|(alias, schema)| {
-            let mut versions: Vec<i128> = schema.versions.iter().map(|v| v.version).collect();
-            versions.sort_unstable();
-            (alias.clone(), versions)
-        })
-        .collect();
-    store.import_versions.insert(uri.clone(), import_versions);
-
+fn analyze(ast: &SchemaAst, own_path: Option<&Path>) -> Result<(ResolvedSchema, HashMap<String, Vec<i128>>), SchemaError> {
+    let (imports, import_versions) = match own_path {
+        Some(p) => {
+            let imports = ImportOrchestrator::new().resolve_imports_for(ast, p)?;
+            let vers = imports
+                .iter()
+                .map(|(a, s)| {
+                    let mut vs: Vec<_> = s.versions.iter().map(|v| v.version).collect();
+                    vs.sort_unstable();
+                    (a.clone(), vs)
+                })
+                .collect();
+            (imports, vers)
+        }
+        None if ast.imports.is_empty() => (HashMap::new(), HashMap::new()),
+        None => {
+            return Err(SchemaError::Analysis(AnalysisError::ImportNotFound {
+                path: "<unsaved document>".into(),
+                is_root: false,
+                origin: PathBuf::from("<unsaved document>"),
+                span: ast.span,
+                line: ast.line,
+            }));
+        }
+    };
     let mut ir = SchemaAnalyzer::new(ast, imports);
     ir.run()?;
-    Ok(ir.finish()?)
+    Ok((ir.finish()?, import_versions))
 }
 
-#[allow(clippy::result_large_err)]
-fn handle_text_update(
-    store: &mut DocStore,
-    uri: Uri,
-    text: String,
-    connection: &Connection,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+fn handle_text_update(docs: &mut HashMap<String, DocumentState>, uri: Uri, text: String, conn: &Connection) -> DynResult {
     let own_path = uri_to_path(&uri);
-
-    let diagnostics = match parse_ast(&text) {
+    let doc = docs.entry(uri.as_str().to_owned()).or_default();
+    let li = LineIndex::new(&text);
+    let parsed =
+        Lexer::new(&text).tokenize().map_err(SchemaError::from).and_then(|t| Parser::new(t).parse_schema().map_err(SchemaError::from));
+    let diagnostics = match parsed {
         Ok(ast) => {
-            let analysis_result: Result<ResolvedSchema, SchemaError> = match &own_path {
-                Some(p) => analyze(&ast, p, store, &uri),
-                None if ast.imports.is_empty() => {
-                    let mut ir = SchemaAnalyzer::new(&ast, HashMap::new());
-                    ir.run()
-                        .map_err(SchemaError::from)
-                        .and_then(|_| ir.finish().map_err(SchemaError::from))
-                }
-                None => Err(SchemaError::Analysis(AnalysisError::ImportNotFound {
-                    path: "<unsaved document>".to_string(),
-                    is_root: false,
-                    origin: PathBuf::from("<unsaved document>"),
-                    span: ast.span,
-                    line: ast.line,
-                })),
-            };
-            store.last_good_ast.insert(uri.clone(), ast);
-            match analysis_result {
-                Ok(resolved) => {
-                    let line_index = LineIndex::new(&text);
-                    // this document's own warnings only, deliberately not
-                    // warnings_recursive: an import's spans index a different
-                    // file's text, and that file gets its own diagnostics when
-                    // opened
-                    let warnings = resolved
-                        .warnings
-                        .iter()
-                        .map(|w| warning_to_diagnostic(w, &text, &line_index))
-                        .collect();
-                    store.last_resolved.insert(uri.clone(), resolved);
-                    warnings
+            let mut index = SchemaIndex::build(&ast);
+            doc.defs = DefIndex::build(&ast, &text);
+            match analyze(&ast, own_path.as_deref()) {
+                Ok((resolved, ivs)) => {
+                    index.import_versions = ivs;
+                    doc.index = index;
+                    let ds =
+                        resolved.warnings.iter().map(|w| diag(&text, &li, w.span(), DiagnosticSeverity::WARNING, w.to_string())).collect();
+                    doc.last_resolved = Some(resolved);
+                    ds
                 }
                 Err(err) => {
-                    let line_index = LineIndex::new(&text);
-                    vec![error_to_diagnostic(&err, &text, &line_index)]
+                    index.import_versions = std::mem::take(&mut doc.index.import_versions);
+                    doc.index = index;
+                    vec![diag(&text, &li, err_span(&err, &text), DiagnosticSeverity::ERROR, err.to_string())]
                 }
             }
         }
-        Err(err) => {
-            let line_index = LineIndex::new(&text);
-            vec![error_to_diagnostic(&err, &text, &line_index)]
-        }
+        Err(err) => vec![diag(&text, &li, err_span(&err, &text), DiagnosticSeverity::ERROR, err.to_string())],
     };
-    store.set(uri.clone(), text);
-    publish_diagnostics(connection, uri, diagnostics)
+    doc.text = text;
+    conn.sender.send(Message::Notification(Notification::new(
+        "textDocument/publishDiagnostics".into(),
+        PublishDiagnosticsParams { uri, diagnostics, version: None },
+    )))?;
+    Ok(())
 }
 
-fn position_to_offset(text: &str, pos: Position) -> usize {
-    let mut offset = 0usize;
-    let mut lines = text.split('\n');
+pub(crate) fn position_to_offset(text: &str, pos: Position) -> usize {
+    let (mut offset, mut lines) = (0usize, text.split('\n'));
     for _ in 0..pos.line {
         match lines.next() {
-            Some(line) => offset += line.len() + 1,
+            Some(l) => offset += l.len() + 1,
             None => return text.len(),
         }
     }
-    let line = lines.next().unwrap_or("");
-    let mut utf16_count = 0u32;
-    let mut byte_offset = 0usize;
-    for c in line.chars() {
-        if utf16_count >= pos.character {
+    let (mut utf16, mut bytes) = (0u32, 0usize);
+    for c in lines.next().unwrap_or("").chars() {
+        if utf16 >= pos.character {
             break;
         }
-        utf16_count += c.len_utf16() as u32;
-        byte_offset += c.len_utf8();
+        utf16 += c.len_utf16() as u32;
+        bytes += c.len_utf8();
     }
-    offset + byte_offset
+    offset + bytes
 }
 
-fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
+pub(crate) fn uri_to_path(uri: &Uri) -> Option<PathBuf> {
     url::Url::parse(uri.as_str()).ok()?.to_file_path().ok()
 }

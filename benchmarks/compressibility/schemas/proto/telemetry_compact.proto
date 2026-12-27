@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+message TelemetryCompact {
+  uint32 tick = 1;
+  fixed64 server_id = 2;
+  float pos_x = 3;
+  float pos_y = 4;
+  string label = 5;
+  repeated float samples = 6;
+  repeated uint32 actor_ids = 7;
+}

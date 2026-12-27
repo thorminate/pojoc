@@ -6,10 +6,10 @@ publish = false
 
 [dependencies]
 pojoc = { path = "../runtime" }
-prost = "0.14.3"
-capnp = "0.26.0"
-flatbuffers = "25.12.19"
-bebop = "3.2.3"
+prost = { version = "0.14.3", optional = true }
+capnp = { version = "0.26.0", optional = true }
+flatbuffers = { version = "25.12.19", optional = true }
+bebop = { version = "3.2.3", optional = true }
 rkyv = "0.8.18"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json.workspace = true
@@ -17,6 +17,15 @@ serde_json.workspace = true
 [features]
 default = ["sidecar-json"]
 sidecar-json = ["pojoc/sidecar-json"]
+compare-benches = [
+    "dep:prost",
+    "dep:capnp",
+    "dep:flatbuffers",
+    "dep:bebop",
+    "dep:prost-build",
+    "dep:capnpc",
+    "dep:bebop-tools",
+]
 
 [dev-dependencies]
 criterion = { version = "0.8.2", features = ["html_reports"] }
@@ -24,33 +33,39 @@ pojoc-build = { path = "../build", default-features = false, features = ["macros
 
 [build-dependencies]
 pojoc-build = { path = "../build", default-features = false, features = ["serde"] }
-prost-build = "0.14.3"
-capnpc = "0.26.0"
-bebop-tools = "3.2.3"
+prost-build = { version = "0.14.3", optional = true }
+capnpc = { version = "0.26.0", optional = true }
+bebop-tools = { version = "3.2.3", optional = true }
 
 [[bench]]
 name = "roundtrip"
 harness = false
+required-features = ["compare-benches"]
 
 [[bench]]
 name = "encode"
 harness = false
+required-features = ["compare-benches"]
 
 [[bench]]
 name = "decode"
 harness = false
+required-features = ["compare-benches"]
 
 [[bench]]
 name = "stress"
 harness = false
+required-features = ["compare-benches"]
 
 [[bench]]
 name = "size"
 harness = false
+required-features = ["compare-benches"]
 
 [[bench]]
 name = "intern_size"
 harness = false
+required-features = ["compare-benches"]
 
 [[bench]]
 name = "intern_speed"

@@ -14,17 +14,24 @@ pub use delta::*;
 pub use encode::*;
 pub use error::*;
 pub use intern::*;
-use std::borrow::Borrow;
 pub use varint::*;
 
 #[cfg(feature = "serde")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "serde")]
+pub use serde_bytes::Bytes as SerdeBytes;
 use smallvec::SmallVec;
+use std::borrow::Borrow;
 
-/// vector that stores up to 8 elements inline before spilling to the heap
 pub type PojocVec<T> = SmallVec<[T; 8]>;
 
-/// map for `map<K, V>(N)` fields, linear not hashed, fine for the small N fixed maps use
+#[cfg(not(feature = "secure-hasher"))]
+pub type PojocHasher = ahash::RandomState;
+#[cfg(feature = "secure-hasher")]
+pub type PojocHasher = std::collections::hash_map::RandomState;
+
+pub type PojocMap<K, V> = std::collections::HashMap<K, V, PojocHasher>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 #[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
 pub struct PojocFixedMap<K, V, const N: usize = 0> {
@@ -34,18 +41,12 @@ pub struct PojocFixedMap<K, V, const N: usize = 0> {
 impl<K, V, const N: usize> PojocFixedMap<K, V, N> {
     #[inline]
     pub const fn new() -> Self {
-        Self {
-            inner: PojocVec::new_const(),
-        }
+        Self { inner: PojocVec::new_const() }
     }
-
     #[inline]
     pub fn with_capacity(n: usize) -> Self {
-        Self {
-            inner: PojocVec::with_capacity(n),
-        }
+        Self { inner: PojocVec::with_capacity(n) }
     }
-
     #[inline]
     pub fn push(&mut self, val: (K, V)) {
         self.inner.push(val);
@@ -82,38 +83,26 @@ impl<K, V, const N: usize> PojocFixedMap<K, V, N> {
 
 impl<K: Eq, V, const N: usize> PojocFixedMap<K, V, N> {
     #[inline]
-    pub fn get<Q>(&self, key: &Q) -> Option<&V>
+    pub fn get<Q: Eq + ?Sized>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
-        Q: Eq + ?Sized,
     {
-        self.inner
-            .iter()
-            .find(|(k, _)| k.borrow() == key)
-            .map(|(_, v)| v)
+        self.inner.iter().find(|(k, _)| k.borrow() == key).map(|(_, v)| v)
     }
-
     #[inline]
-    pub fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    pub fn get_mut<Q: Eq + ?Sized>(&mut self, key: &Q) -> Option<&mut V>
     where
         K: Borrow<Q>,
-        Q: Eq + ?Sized,
     {
-        self.inner
-            .iter_mut()
-            .find(|(k, _)| k.borrow() == key)
-            .map(|(_, v)| v)
+        self.inner.iter_mut().find(|(k, _)| k.borrow() == key).map(|(_, v)| v)
     }
-
     #[inline]
-    pub fn contains_key<Q>(&self, key: &Q) -> bool
+    pub fn contains_key<Q: Eq + ?Sized>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
-        Q: Eq + ?Sized,
     {
         self.get(key).is_some()
     }
-
     #[inline]
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
         if let Some((_, v)) = self.inner.iter_mut().find(|(k, _)| *k == key) {
@@ -123,15 +112,13 @@ impl<K: Eq, V, const N: usize> PojocFixedMap<K, V, N> {
             None
         }
     }
-
     #[inline]
-    pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    pub fn remove<Q: Eq + ?Sized>(&mut self, key: &Q) -> Option<V>
     where
         K: Borrow<Q>,
-        Q: Eq + ?Sized,
     {
-        let index = self.inner.iter().position(|(k, _)| k.borrow() == key)?;
-        Some(self.inner.swap_remove(index).1)
+        let idx = self.inner.iter().position(|(k, _)| k.borrow() == key)?;
+        Some(self.inner.swap_remove(idx).1)
     }
 }
 
@@ -146,32 +133,21 @@ impl<K: Default, V: Default, const N: usize> Default for PojocFixedMap<K, V, N> 
     }
 }
 
-impl<K, V, const N: usize> IntoIterator for PojocFixedMap<K, V, N> {
-    type Item = (K, V);
-    type IntoIter = smallvec::IntoIter<[(K, V); 8]>;
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        self.inner.into_iter()
-    }
+macro_rules! impl_fixed_map_into_iter {
+    ([$($lt:lifetime,)?] $self_ty:ty, $item:ty, $iter:ty, $method:ident) => {
+        impl<$($lt,)? K, V, const N: usize> IntoIterator for $self_ty {
+            type Item = $item;
+            type IntoIter = $iter;
+            #[inline]
+            fn into_iter(self) -> Self::IntoIter {
+                self.inner.$method()
+            }
+        }
+    };
 }
-
-impl<'a, K, V, const N: usize> IntoIterator for &'a PojocFixedMap<K, V, N> {
-    type Item = &'a (K, V);
-    type IntoIter = std::slice::Iter<'a, (K, V)>;
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        self.inner.iter()
-    }
-}
-
-impl<'a, K, V, const N: usize> IntoIterator for &'a mut PojocFixedMap<K, V, N> {
-    type Item = &'a mut (K, V);
-    type IntoIter = std::slice::IterMut<'a, (K, V)>;
-    #[inline]
-    fn into_iter(self) -> Self::IntoIter {
-        self.inner.iter_mut()
-    }
-}
+impl_fixed_map_into_iter!([] PojocFixedMap<K, V, N>, (K, V), smallvec::IntoIter<[(K, V); 8]>, into_iter);
+impl_fixed_map_into_iter!(['a,] &'a PojocFixedMap<K, V, N>, &'a (K, V), std::slice::Iter<'a, (K, V)>, iter);
+impl_fixed_map_into_iter!(['a,] &'a mut PojocFixedMap<K, V, N>, &'a mut (K, V), std::slice::IterMut<'a, (K, V)>, iter_mut);
 
 impl<K: Eq, V, const N: usize> FromIterator<(K, V)> for PojocFixedMap<K, V, N> {
     #[inline]
@@ -184,41 +160,16 @@ impl<K: Eq, V, const N: usize> FromIterator<(K, V)> for PojocFixedMap<K, V, N> {
     }
 }
 
-/// aHash's randomly seeded hash builder for maps and string interning.
-#[cfg(not(feature = "secure-hasher"))]
-pub type PojocHasher = ahash::RandomState;
-
-/// Rust's standard hash builder for maps and string interning.
-#[cfg(feature = "secure-hasher")]
-pub type PojocHasher = std::collections::hash_map::RandomState;
-
-/// map for `map<K, V>` fields, backed by HashMap keyed with [`PojocHasher`]
-pub type PojocMap<K, V> = std::collections::HashMap<K, V, PojocHasher>;
-
-#[cfg(feature = "serde")]
-pub use serde_bytes::Bytes as SerdeBytes;
-
-/// a `lazy` field's value: unread bytes plus a decoder to run on get, or an
-/// already-decoded value
 pub enum LazyView<'buf, T> {
-    Raw {
-        buf: &'buf [u8],
-        // fixed 'buf (not elided) so a decoded T borrowing the buffer type-checks
-        decode_fn: fn(&'buf [u8], &mut usize) -> PojocResult<T>,
-    },
+    Raw { buf: &'buf [u8], decode_fn: fn(&'buf [u8], &mut usize) -> PojocResult<T> },
     Owned(T),
 }
 
 impl<'buf, T> LazyView<'buf, T> {
     #[inline]
-    pub const fn new(
-        buf: &'buf [u8],
-        decode_fn: fn(&'buf [u8], &mut usize) -> PojocResult<T>,
-    ) -> Self {
+    pub const fn new(buf: &'buf [u8], decode_fn: fn(&'buf [u8], &mut usize) -> PojocResult<T>) -> Self {
         Self::Raw { buf, decode_fn }
     }
-
-    // yes this is supposed to consume self.
     #[inline]
     pub fn get(self) -> PojocResult<T> {
         match self {
@@ -226,7 +177,6 @@ impl<'buf, T> LazyView<'buf, T> {
             Self::Owned(val) => Ok(val),
         }
     }
-
     #[inline]
     pub fn raw_bytes(&self) -> Option<&'buf [u8]> {
         match self {
@@ -236,13 +186,10 @@ impl<'buf, T> LazyView<'buf, T> {
     }
 }
 
-impl<'buf, T: Clone> Clone for LazyView<'buf, T> {
+impl<T: Clone> Clone for LazyView<'_, T> {
     fn clone(&self) -> Self {
         match self {
-            Self::Raw { buf, decode_fn } => Self::Raw {
-                buf,
-                decode_fn: *decode_fn,
-            },
+            Self::Raw { buf, decode_fn } => Self::Raw { buf, decode_fn: *decode_fn },
             Self::Owned(val) => Self::Owned(val.clone()),
         }
     }
@@ -250,35 +197,40 @@ impl<'buf, T: Clone> Clone for LazyView<'buf, T> {
 
 #[cfg(feature = "serde")]
 impl<T: Serialize> Serialize for LazyView<'_, T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Raw { buf, decode_fn } => decode_fn(buf, &mut 0)
-                .map_err(serde::ser::Error::custom)?
-                .serialize(serializer),
-            Self::Owned(value) => value.serialize(serializer),
+            Self::Raw { buf, decode_fn } => decode_fn(buf, &mut 0).map_err(serde::ser::Error::custom)?.serialize(s),
+            Self::Owned(v) => v.serialize(s),
         }
     }
 }
 
 #[cfg(feature = "serde")]
 impl<'de: 'buf, 'buf, T: Deserialize<'de>> Deserialize<'de> for LazyView<'buf, T> {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        T::deserialize(deserializer).map(Self::Owned)
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        T::deserialize(d).map(Self::Owned)
     }
 }
 
-impl<'buf, T> std::fmt::Debug for LazyView<'buf, T> {
+impl<T> std::fmt::Debug for LazyView<'_, T> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Raw { buf, .. } => write!(f, "LazyView::Raw(<{} bytes>)", buf.len()),
-            Self::Owned(_) => write!(f, "LazyView::Owned"),
+            Self::Owned(_) => f.write_str("LazyView::Owned"),
         }
     }
 }
 
-/// builds a [`PojocVec`], or a fixed array when a `; N` length is given,
-/// converting each element with `Into` when a target type is named
-///
+#[doc(hidden)]
+#[inline]
+pub fn __safe_cast<T, U>(x: T) -> U
+where
+    T: TryInto<U>,
+    T::Error: std::fmt::Debug,
+{
+    x.try_into().expect("pojvec!: conversion failed")
+}
+
 /// ```
 /// use pojoc::{PojocVec, pojvec};
 ///
@@ -292,57 +244,15 @@ impl<'buf, T> std::fmt::Debug for LazyView<'buf, T> {
 /// ```
 #[macro_export]
 macro_rules! pojvec {
-    () => {
-        $crate::PojocVec::new()
-    };
-
-    ($t:ty =>) => {
-        $crate::PojocVec::<$t>::new()
-    };
-
-    // [$t; $n] default-filled
-    ($t:ty =>; $n:literal) => {
-        ::core::array::from_fn::<$t, $n, _>(|_| <$t as ::core::default::Default>::default())
-    };
-
-    ($t:ty => $($x:expr),+ $(,)?) => {{
-        trait SafeCast<T> { fn cast(self) -> T; }
-        impl<T, U> SafeCast<U> for T where T: ::core::convert::TryInto<U>, <T as ::core::convert::TryInto<U>>::Error: ::core::fmt::Debug {
-            fn cast(self) -> U { self.try_into().expect("pojvec!: conversion failed") }
-        }
-        $crate::PojocVec::from_vec(vec![$( SafeCast::<$t>::cast($x) ),+])
-    }};
-
-    ($t:ty => $($x:expr),+ $(,)?; $n:literal) => {{
-        trait SafeCast<T> { fn cast(self) -> T; }
-        impl<T, U> SafeCast<U> for T where T: ::core::convert::TryInto<U>, <T as ::core::convert::TryInto<U>>::Error: ::core::fmt::Debug {
-            fn cast(self) -> U { self.try_into().expect("pojvec!: conversion failed") }
-        }
-        let __arr: [$t; $n] = [$( SafeCast::<$t>::cast($x) ),+];
-        __arr
-    }};
-
-    ($($x:expr),+ $(,)?; $n:literal) => {{
-        trait SafeCast<T> { fn cast(self) -> T; }
-        impl<T, U> SafeCast<U> for T where T: ::core::convert::TryInto<U>, <T as ::core::convert::TryInto<U>>::Error: ::core::fmt::Debug {
-            fn cast(self) -> U { self.try_into().expect("pojvec!: conversion failed") }
-        }
-        let __arr: [_; $n] = [$( SafeCast::cast($x) ),+];
-        __arr
-    }};
-
-    ($($x:expr),+ $(,)?) => {{
-        trait SafeCast<T> { fn cast(self) -> T; }
-        impl<T, U> SafeCast<U> for T where T: ::core::convert::TryInto<U>, <T as ::core::convert::TryInto<U>>::Error: ::core::fmt::Debug {
-            fn cast(self) -> U { self.try_into().expect("pojvec!: conversion failed") }
-        }
-        $crate::PojocVec::from_vec(vec![$( SafeCast::cast($x) ),+])
-    }};
+    () => { $crate::PojocVec::new() };
+    ($t:ty =>) => { $crate::PojocVec::<$t>::new() };
+    ($t:ty =>; $n:literal) => { ::core::array::from_fn::<$t, $n, _>(|_| <$t as Default>::default()) };
+    ($t:ty => $($x:expr),+ $(,)?) => { $crate::PojocVec::from_vec(vec![$($crate::__safe_cast::<_, $t>($x)),+]) };
+    ($t:ty => $($x:expr),+ $(,)?; $n:literal) => {{ let a: [$t; $n] = [$($crate::__safe_cast::<_, $t>($x)),+]; a }};
+    ($($x:expr),+ $(,)?; $n:literal) => {{ let a: [_; $n] = [$($crate::__safe_cast($x)),+]; a }};
+    ($($x:expr),+ $(,)?) => { $crate::PojocVec::from_vec(vec![$($crate::__safe_cast($x)),+]) };
 }
 
-/// builds a `[u8; N]` for a `FixedString` field from a string literal, asserting
-/// the length matches at compile time
-///
 /// ```
 /// use pojoc::pojstr;
 ///
@@ -352,17 +262,11 @@ macro_rules! pojvec {
 #[macro_export]
 macro_rules! pojstr {
     ($s:literal, $n:expr) => {{
-        const _ASSERT: () = assert!(
-            $s.as_bytes().len() == $n,
-            "pojstr!: string length does not match expected size"
-        );
+        const _: () = assert!($s.as_bytes().len() == $n, "pojstr!: string length does not match expected size");
         *$s.as_bytes().first_chunk::<$n>().unwrap()
     }};
 }
 
-/// builds a [`PojocMap`], or a [`PojocFixedMap`] when an `N` capacity is given,
-/// converting each key/value with `Into`
-///
 /// ```
 /// use pojoc::{PojocFixedMap, PojocMap, pojmap};
 ///
@@ -375,49 +279,23 @@ macro_rules! pojstr {
 /// ```
 #[macro_export]
 macro_rules! pojmap {
-    () => {{
-        $crate::PojocMap::default()
-    }};
-
-    ($k:ty, $v:ty) => {{
-        $crate::PojocMap::<$k, $v>::default()
-    }};
-
+    () => { $crate::PojocMap::default() };
+    ($k:ty, $v:ty) => { $crate::PojocMap::<$k, $v>::default() };
     ($($k:expr => $v:expr),+ $(,)?) => {{
-        let mut __m = $crate::PojocMap::default();
-        $(
-            __m.insert(
-                ::core::convert::Into::into($k),
-                ::core::convert::Into::into($v),
-            );
-        )+
-        __m
+        let mut m = $crate::PojocMap::default();
+        $(m.insert(Into::into($k), Into::into($v));)+
+        m
     }};
-
-    ($n:literal) => {{
-        $crate::PojocFixedMap::with_capacity($n)
-    }};
-
-    ($k:ty, $v:ty; $n:literal) => {{
-        $crate::PojocFixedMap::<$k, $v>::with_capacity($n)
-    }};
-
+    ($n:literal) => { $crate::PojocFixedMap::with_capacity($n) };
+    ($k:ty, $v:ty; $n:literal) => { $crate::PojocFixedMap::<$k, $v>::with_capacity($n) };
     ($($k:expr => $v:expr),+ $(,)?; $n:literal) => {{
-        const __LEN: usize = [$(stringify!($k)),+].len();
-        const _: () = assert!(__LEN == $n, "pojmap!: entry count does not match declared size");
-        let mut __m = $crate::PojocFixedMap::with_capacity($n);
-        $(
-            __m.push((
-                ::core::convert::Into::into($k),
-                ::core::convert::Into::into($v),
-            ));
-        )+
-        __m
+        const _: () = assert!([$(stringify!($k)),+].len() == $n, "pojmap!: entry count does not match declared size");
+        let mut m = $crate::PojocFixedMap::with_capacity($n);
+        $(m.push((Into::into($k), Into::into($v)));)+
+        m
     }};
 }
 
-/// Build a tuple, converting each element with `Into`.
-///
 /// ```
 /// use pojoc::pojtup;
 ///
@@ -428,7 +306,5 @@ macro_rules! pojmap {
 /// ```
 #[macro_export]
 macro_rules! pojtup {
-    ($($x:expr),+ $(,)?) => {{
-        ($(::core::convert::Into::into($x)),+)
-    }};
+    ($($x:expr),+ $(,)?) => { ($(::core::convert::Into::into($x)),+) };
 }

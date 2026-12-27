@@ -1,28 +1,21 @@
 //! TypeScript codecs over the same resolved layouts as the Rust target.
 
-use super::version_uses_intern;
-use crate::core::types::{ResolvedTypeRef, TypeId, is_primitive, normalize_type};
-use crate::schema::ir::ir_types::{
-    DefaultValue, FieldIR, ResolvedConst, ResolvedSchema, latest_by_name,
-};
+use super::{bitset_literal_bytes, fixed_payload_sizes, version_bytes, version_uses_intern};
+use crate::core::types::{ResolvedTypeRef, TypeId, primitive_info};
+use crate::schema::ir::ir_types::{DefaultValue, FieldIR, ResolvedConst, ResolvedSchema, latest_by_name};
 use crate::schema::ir::lineage::FieldMapping;
-use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::{self, Write};
 
 mod compiled;
-mod exports;
 mod literals;
-mod readers;
+mod plan;
 mod runtime;
-mod types;
-mod writers;
 
-use literals::{PRINT_WIDTH, data_key, emit_value, property_key, string_literal};
-use types::type_expr;
+use literals::{PRINT_WIDTH, data_key, emit_number_map, emit_type_union, property_key, string_literal};
+use plan::{FieldPlan, RootPlan, SchemaPlan, TsDefault, UnionVariantPlan, WireType};
 
-/// Select code paths tuned for a JavaScript runtime.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum RuntimeProfile {
     #[default]
     Portable,
@@ -32,9 +25,8 @@ pub enum RuntimeProfile {
 
 impl std::str::FromStr for RuntimeProfile {
     type Err = &'static str;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
+    fn from_str(v: &str) -> Result<Self, Self::Err> {
+        match v {
             "portable" => Ok(Self::Portable),
             "bun" => Ok(Self::Bun),
             "node" => Ok(Self::Node),
@@ -43,7 +35,6 @@ impl std::str::FromStr for RuntimeProfile {
     }
 }
 
-/// Options for the generated TypeScript module.
 #[derive(Clone, Copy, Default)]
 pub struct GenerationOptions {
     pub standalone: bool,
@@ -51,79 +42,53 @@ pub struct GenerationOptions {
     pub compact: bool,
 }
 
-/// Generate a TypeScript module that imports the versioned npm runtime API.
 pub fn generate(schema: &ResolvedSchema) -> Result<String, Error> {
     generate_with_runtime(schema, false, RuntimeProfile::Portable)
 }
-
-/// Generate a self-contained TypeScript module with no package dependencies.
 pub fn generate_standalone(schema: &ResolvedSchema) -> Result<String, Error> {
     generate_with_runtime(schema, true, RuntimeProfile::Portable)
 }
-
-/// Generate a TypeScript codec with an explicit runtime profile.
-pub fn generate_with_runtime(
-    schema: &ResolvedSchema,
-    standalone: bool,
-    profile: RuntimeProfile,
-) -> Result<String, Error> {
-    generate_with_options(
-        schema,
-        GenerationOptions {
-            standalone,
-            runtime: profile,
-            ..GenerationOptions::default()
-        },
-    )
+pub fn generate_with_runtime(schema: &ResolvedSchema, standalone: bool, runtime: RuntimeProfile) -> Result<String, Error> {
+    generate_with_options(schema, GenerationOptions { standalone, runtime, compact: false })
 }
 
-/// Generate a TypeScript codec with the requested runtime and size options.
-pub fn generate_with_options(
-    schema: &ResolvedSchema,
-    options: GenerationOptions,
-) -> Result<String, Error> {
-    let standalone = if options.standalone {
-        " --standalone"
-    } else {
-        ""
-    };
-    let compact = if options.compact { " --compact" } else { "" };
-    let (profile_name, profile_option, runtime_import) = match options.runtime {
-        RuntimeProfile::Portable => (None, "", "pojoc/v1"),
-        RuntimeProfile::Bun => (Some("bun"), " --bun", "pojoc/v1/bun"),
-        RuntimeProfile::Node => (Some("node"), " --node", "pojoc/v1/node"),
+pub fn generate_with_options(schema: &ResolvedSchema, options: GenerationOptions) -> Result<String, Error> {
+    let flag = match options.runtime {
+        RuntimeProfile::Portable => "",
+        RuntimeProfile::Bun => " --bun",
+        RuntimeProfile::Node => " --node",
     };
     let mut schemas = Vec::new();
     collect_schemas(schema, &mut schemas);
     let root = schemas.len() - 1;
-    let plans = schemas
-        .iter()
-        .map(|schema| schema_plan(schema, &schemas))
-        .collect::<Result<Vec<_>, _>>()?;
-    let required_types = required_types(&schemas, root);
+    let plans: Vec<_> = schemas.iter().map(|s| schema_plan(s, &schemas)).collect::<Result<_, _>>()?;
+    let req = required_types(&schemas, root);
     let mut body = String::new();
-    for (scope, schema) in schemas.iter().enumerate() {
-        emit_types(
-            &mut body,
-            &schemas,
-            scope,
-            schema,
-            scope == root,
-            &required_types,
-        );
+    for (scope, s) in schemas.iter().enumerate() {
+        emit_types(&mut body, &schemas, scope, s, scope == root, &req);
     }
-    let root_type = type_name(root, &schema.name_hint);
-    writeln!(body, "type __Current = {root_type};").unwrap();
-    let imports = compiled::emit(&mut body, &plans, root, profile_name, options.compact);
+    writeln!(body, "type __Current = {};", type_name(root, &schema.name_hint)).unwrap();
+    let imports = compiled::emit(&mut body, &plans, root, options.runtime, options.compact);
 
     let mut out = format!(
-        "// @generated by pojoc --target typescript{standalone}{profile_option}{compact}\n"
+        "// @generated by pojoc --target typescript{}{flag}{}\n",
+        if options.standalone { " --standalone" } else { "" },
+        if options.compact { " --compact" } else { "" }
     );
     if options.standalone {
         runtime::emit(&mut out, &imports);
     } else {
-        exports::emit_imports(&mut out, &imports, runtime_import);
-        out.push('\n');
+        let items: Vec<_> = imports.iter().copied().collect();
+        let inline = format!("import {{ {} }} from \"pojoc\";", items.join(", "));
+        if inline.len() <= PRINT_WIDTH {
+            writeln!(out, "{inline}\n").unwrap();
+        } else {
+            out.push_str("import {\n");
+            for item in items {
+                writeln!(out, "  {item},").unwrap();
+            }
+            out.push_str("} from \"pojoc\";\n\n");
+        }
     }
     out.push_str(&body);
     Ok(out)
@@ -135,56 +100,127 @@ pub enum Error {
     Version(i128),
 }
 
-fn collect_schemas<'a>(schema: &'a ResolvedSchema, schemas: &mut Vec<&'a ResolvedSchema>) {
-    if schemas.iter().any(|other| std::ptr::eq(*other, schema)) {
+fn collect_schemas<'a>(schema: &'a ResolvedSchema, out: &mut Vec<&'a ResolvedSchema>) {
+    if out.iter().any(|o| std::ptr::eq(*o, schema)) {
         return;
     }
-    let imports: BTreeMap<_, _> = schema.imports.iter().collect();
-    for child in imports.values() {
-        collect_schemas(child, schemas);
+    for child in schema.imports.iter().collect::<BTreeMap<_, _>>().values() {
+        collect_schemas(child, out);
     }
-    schemas.push(schema);
+    out.push(schema);
 }
 
-fn scope_of(schemas: &[&ResolvedSchema], schema: &ResolvedSchema) -> usize {
-    schemas
-        .iter()
-        .position(|other| std::ptr::eq(*other, schema))
-        .unwrap()
+fn scope_of(schemas: &[&ResolvedSchema], s: &ResolvedSchema) -> usize {
+    schemas.iter().position(|o| std::ptr::eq(*o, s)).unwrap()
 }
-
 fn type_name(scope: usize, name: &str) -> String {
     format!("__S{scope}_{name}")
 }
-
 fn id_key(id: &TypeId) -> String {
     format!("{}@{}", id.name, id.version)
 }
-
-fn newest_id<'a, T>(items: &'a std::collections::HashMap<TypeId, T>, id: &'a TypeId) -> &'a TypeId {
-    items
-        .keys()
-        .filter(|key| key.name == id.name)
-        .max_by_key(|key| key.version)
-        .unwrap_or(id)
+fn newest_id<'a, T>(items: &'a HashMap<TypeId, T>, id: &'a TypeId) -> &'a TypeId {
+    items.keys().filter(|k| k.name == id.name).max_by_key(|k| k.version).unwrap_or(id)
 }
 
-fn declarations(
-    out: &mut String,
-    schemas: &[&ResolvedSchema],
-    scope: usize,
-    name: &str,
-    fields: &[FieldIR],
-) {
+enum TypeExpr {
+    Name(String),
+    Generic(&'static str, Vec<TypeExpr>),
+    Tuple(Vec<TypeExpr>),
+    Nullable(Box<TypeExpr>),
+}
+
+impl fmt::Display for TypeExpr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (open, items, close) = match self {
+            Self::Name(n) => return f.write_str(n),
+            Self::Nullable(i) => return write!(f, "{i} | null"),
+            Self::Generic(n, items) => {
+                write!(f, "{n}")?;
+                ("<", items, ">")
+            }
+            Self::Tuple(items) => ("[", items, "]"),
+        };
+        f.write_str(open)?;
+        for (i, it) in items.iter().enumerate() {
+            if i != 0 {
+                f.write_str(", ")?;
+            }
+            write!(f, "{it}")?;
+        }
+        f.write_str(close)
+    }
+}
+
+impl TypeExpr {
+    fn visit_names(&self, f: &mut impl FnMut(&str)) {
+        match self {
+            Self::Name(n) => f(n),
+            Self::Generic(_, xs) | Self::Tuple(xs) => xs.iter().for_each(|i| i.visit_names(f)),
+            Self::Nullable(i) => i.visit_names(f),
+        }
+    }
+
+    fn emit(&self, out: &mut String, indent: usize, suffix: &str) {
+        if let Self::Nullable(i) = self {
+            return i.emit(out, indent, &format!(" | null{suffix}"));
+        }
+        let inline = self.to_string();
+        let col = out.rsplit('\n').next().unwrap_or_default().len();
+        let (open, items, close, trail) = match self {
+            _ if col + inline.len() + suffix.len() <= PRINT_WIDTH => {
+                return write!(out, "{inline}{suffix}").unwrap();
+            }
+            Self::Generic(n, xs) if !matches!(xs.as_slice(), [Self::Name(_)]) => (format!("{n}<"), xs, ">", false),
+            Self::Tuple(xs) if !xs.is_empty() => ("[".into(), xs, "]", true),
+            _ => return write!(out, "{inline}{suffix}").unwrap(),
+        };
+        writeln!(out, "{open}").unwrap();
+        let child = indent + 2;
+        for (i, it) in items.iter().enumerate() {
+            write!(out, "{:child$}", "").unwrap();
+            it.emit(out, child, if trail || i + 1 < items.len() { "," } else { "" });
+            out.push('\n');
+        }
+        write!(out, "{:indent$}{close}{suffix}", "").unwrap();
+    }
+}
+
+fn type_expr(ty: &ResolvedTypeRef, schemas: &[&ResolvedSchema], scope: usize) -> TypeExpr {
+    use ResolvedTypeRef::*;
+    use TypeExpr::{Generic, Name, Nullable};
+    let child = |t| type_expr(t, schemas, scope);
+    match ty {
+        Scalar(id) => Name(primitive_info(&id.name).map_or_else(|| type_name(scope, &id.name), |p| p.typescript_type.into())),
+        Enum(id, _) | Bitset(id, _) | Union(id) => Name(type_name(scope, &id.name)),
+        ImportedSchema { alias, root_name, .. } => Name(type_name(scope_of(schemas, &schemas[scope].imports[alias]), root_name)),
+        Array(t) | FixedArray(t, _) | DeltaArray(t) | FixedDeltaArray(t, _) => {
+            let arr = match t.as_ref() {
+                Scalar(id) => primitive_info(&id.name).and_then(|p| p.typescript_array),
+                _ => None,
+            };
+            arr.map_or_else(|| Generic("Array", vec![child(t)]), |n| Name(n.into()))
+        }
+        Map(k, v) => Generic("Map", vec![child(k), child(v)]),
+        FixedMap(k, v, _) => Generic("Array", vec![TypeExpr::Tuple(vec![child(k), child(v)])]),
+        Tuple(xs) => TypeExpr::Tuple(xs.iter().map(child).collect()),
+        Optional(t) => Nullable(Box::new(child(t))),
+        Boxed(t) | Constrained { inner: t, .. } => child(t),
+        Interned(_) => Name("string".into()),
+        FixedString(_) => Name("Uint8Array".into()),
+        VFloat { .. } => Name("number".into()),
+    }
+}
+
+fn emit_interface(out: &mut String, schemas: &[&ResolvedSchema], scope: usize, name: &str, fields: &[FieldIR]) {
     let internal = type_name(scope, name);
     if fields.is_empty() {
-        writeln!(out, "interface {internal} {{}}").unwrap();
-        return;
+        return writeln!(out, "interface {internal} {{}}").unwrap();
     }
     writeln!(out, "interface {internal} {{").unwrap();
-    for field in fields {
-        write!(out, "  {}: ", property_key(&field.name)).unwrap();
-        type_expr(&field.ty, schemas, scope).emit(out, 2, ";");
+    for f in fields {
+        write!(out, "  {}: ", property_key(&f.name)).unwrap();
+        type_expr(&f.ty, schemas, scope).emit(out, 2, ";");
         out.push('\n');
     }
     out.push_str("}\n");
@@ -195,69 +231,53 @@ fn emit_constants(out: &mut String, internal: &str, name: &str, constants: &[Res
         return;
     }
     writeln!(out, "const {internal} = {{").unwrap();
-    for constant in constants {
-        let value = match &constant.value {
-            DefaultValue::Int(n) if matches!(constant.rust_type, "u64" | "i64") => format!("{n}n"),
+    for c in constants {
+        let val = match &c.value {
+            DefaultValue::Int(n) if matches!(c.rust_type, "u64" | "i64") => format!("{n}n"),
             DefaultValue::Int(n) => n.to_string(),
-            DefaultValue::Float(n) if constant.rust_type == "f32" => format!("Math.fround({n})"),
+            DefaultValue::Float(n) if c.rust_type == "f32" => format!("Math.fround({n})"),
             DefaultValue::Float(n) => n.to_string(),
-            DefaultValue::Bool(value) => value.to_string(),
-            DefaultValue::Str(value) => string_literal(value),
-            _ => unreachable!("the analyzer only accepts scalar constants"),
+            DefaultValue::Bool(b) => b.to_string(),
+            DefaultValue::Str(s) => string_literal(s),
+            _ => unreachable!("scalar constants only"),
         };
-        writeln!(out, "  {}: {value},", data_key(&constant.name)).unwrap();
+        writeln!(out, "  {}: {val},", data_key(&c.name)).unwrap();
     }
     writeln!(out, "}} as const;\nexport {{ {internal} as {name} }};").unwrap();
 }
 
 fn required_types(schemas: &[&ResolvedSchema], root: usize) -> BTreeSet<String> {
-    // Imported schemas contribute types only where the public declarations
-    // reach them. Historical layouts are represented by the wire readers.
-    let mut dependencies = BTreeMap::new();
-    let mut pending = Vec::new();
-    fn field_types(fields: &[FieldIR]) -> Vec<&ResolvedTypeRef> {
-        fields.iter().map(|field| &field.ty).collect()
-    }
+    let (mut deps, mut pending) = (BTreeMap::new(), Vec::new());
     for (scope, schema) in schemas.iter().enumerate() {
-        let mut add = |name: &str, types: Vec<&ResolvedTypeRef>| {
-            let name = type_name(scope, name);
+        let mut add = |name: &str, tys: Vec<&ResolvedTypeRef>| {
+            let key = type_name(scope, name);
             if scope == root {
-                pending.push(name.clone());
+                pending.push(key.clone());
             }
-            let mut references = BTreeSet::new();
-            for ty in types {
-                type_expr(ty, schemas, scope).visit_names(&mut |name| {
-                    references.insert(name.to_owned());
+            let mut refs = BTreeSet::new();
+            for t in tys {
+                type_expr(t, schemas, scope).visit_names(&mut |n| {
+                    refs.insert(n.into());
                 });
             }
-            dependencies.insert(name, references);
+            deps.insert(key, refs);
         };
-        add(
-            &schema.name_hint,
-            field_types(&schema.versions.last().unwrap().fields),
-        );
-        for (name, (_, record)) in latest_by_name(&schema.types.types) {
-            add(&name, field_types(&record.fields));
+        add(&schema.name_hint, schema.versions.last().unwrap().fields.iter().map(|f| &f.ty).collect());
+        for (n, (_, r)) in latest_by_name(&schema.types.types) {
+            add(&n, r.fields.iter().map(|f| &f.ty).collect());
         }
-        for (name, (_, union)) in latest_by_name(&schema.unions.unions) {
-            add(
-                &name,
-                union
-                    .variants
-                    .iter()
-                    .map(|variant| &variant.payload)
-                    .collect(),
-            );
+        for (n, (_, u)) in latest_by_name(&schema.unions.unions) {
+            add(&n, u.variants.iter().map(|v| &v.payload).collect());
         }
     }
-    let mut required = BTreeSet::new();
+    let mut req = BTreeSet::new();
     while let Some(name) = pending.pop() {
-        if let Some(references) = dependencies.remove(&name) {
-            pending.extend(references);
+        if let Some(refs) = deps.remove(&name) {
+            pending.extend(refs);
         }
-        required.insert(name);
+        req.insert(name);
     }
-    required
+    req
 }
 
 fn emit_types(
@@ -269,366 +289,222 @@ fn emit_types(
     required: &BTreeSet<String>,
 ) {
     let start = out.len();
-    let records: BTreeMap<_, _> = latest_by_name(&schema.types.types).into_iter().collect();
-    let enums: BTreeMap<_, _> = latest_by_name(&schema.enums.enums).into_iter().collect();
-    let unions: BTreeMap<_, _> = latest_by_name(&schema.unions.unions).into_iter().collect();
-    let bitsets: BTreeMap<_, _> = latest_by_name(&schema.bitsets.bitsets)
-        .into_iter()
-        .collect();
-    let export_type = |out: &mut String, name: &str| {
+    let include = |n: &str| public || required.contains(&type_name(scope, n));
+    let export_ty = |out: &mut String, n: &str| {
         if public {
-            writeln!(
-                out,
-                "export type {{ {} as {name} }};",
-                type_name(scope, name)
-            )
-            .unwrap();
+            writeln!(out, "export type {{ {} as {n} }};", type_name(scope, n)).unwrap();
         }
     };
-    let include = |name: &str| public || required.contains(&type_name(scope, name));
+    let latest_ver = schema.versions.last().unwrap();
     if include(&schema.name_hint) {
-        declarations(
-            out,
-            schemas,
-            scope,
-            &schema.name_hint,
-            &schema.versions.last().unwrap().fields,
-        );
-        export_type(out, &schema.name_hint);
+        emit_interface(out, schemas, scope, &schema.name_hint, &latest_ver.fields);
+        export_ty(out, &schema.name_hint);
     }
     if public {
-        emit_constants(
-            out,
-            "__rootConstants",
-            "constants",
-            &schema.versions.last().unwrap().const_fields,
-        );
+        emit_constants(out, "__rootConstants", "constants", &latest_ver.const_fields);
     }
-    for (name, (_, record)) in records {
+    for (name, (_, r)) in latest_by_name(&schema.types.types).into_iter().collect::<BTreeMap<_, _>>() {
         if !include(&name) {
             continue;
         }
-        declarations(out, schemas, scope, &name, &record.fields);
-        export_type(out, &name);
+        emit_interface(out, schemas, scope, &name, &r.fields);
+        export_ty(out, &name);
         if public {
-            emit_constants(
-                out,
-                &format!("__C{scope}_{name}"),
-                &format!("{name}Constants"),
-                &record.const_fields,
-            );
+            emit_constants(out, &format!("__C{scope}_{name}"), &format!("{name}Constants"), &r.const_fields);
         }
     }
-    for (name, (_, en)) in enums {
+    for (name, (_, en)) in latest_by_name(&schema.enums.enums).into_iter().collect::<BTreeMap<_, _>>() {
         if !include(&name) {
             continue;
         }
         let internal = type_name(scope, &name);
-        let mut values = BTreeMap::from([("Unknown", 0)]);
-        values.extend(en.variants.iter().map(|v| (v.name.as_str(), v.wire_value)));
-        let mut discriminants: Vec<_> = values.values().copied().collect();
-        discriminants.sort_unstable();
-        discriminants.dedup();
-        let members = discriminants.iter().map(u32::to_string).collect::<Vec<_>>();
+        let mut vals = BTreeMap::from([("Unknown", 0)]);
+        vals.extend(en.variants.iter().map(|v| (v.name.as_str(), v.wire_value)));
+        let mut discs: Vec<_> = vals.values().copied().collect();
+        discs.sort_unstable();
+        discs.dedup();
         if public {
             write!(out, "const {internal} = ").unwrap();
-            emit_value(out, &json!(values), 0);
+            emit_number_map(out, &vals, 0);
             writeln!(out, " as const;\nexport {{ {internal} as {name} }};").unwrap();
         }
-        emit_type_union(out, &internal, &members);
+        emit_type_union(out, &internal, &discs.iter().map(u32::to_string).collect::<Vec<_>>());
     }
-    for (name, (_, bs)) in bitsets {
+    for (name, (_, bs)) in latest_by_name(&schema.bitsets.bitsets).into_iter().collect::<BTreeMap<_, _>>() {
         if !include(&name) {
             continue;
         }
         writeln!(out, "type {} = Uint8Array;", type_name(scope, &name)).unwrap();
-        export_type(out, &name);
+        export_ty(out, &name);
         if public {
-            let values: BTreeMap<_, _> = bs
-                .variants
-                .iter()
-                .enumerate()
-                .map(|(i, v)| (&v.name, i))
-                .collect();
+            let vals: BTreeMap<_, _> = bs.variants.iter().enumerate().map(|(i, v)| (&v.name, i)).collect();
             write!(out, "const __B{scope}_{name} = ").unwrap();
-            emit_value(out, &json!(values), 0);
-            writeln!(
-                out,
-                " as const;\nexport {{ __B{scope}_{name} as {name}Bits }};"
-            )
-            .unwrap();
+            emit_number_map(out, &vals, 0);
+            writeln!(out, " as const;\nexport {{ __B{scope}_{name} as {name}Bits }};").unwrap();
         }
     }
-    for (name, (_, union)) in unions {
+    for (name, (_, u)) in latest_by_name(&schema.unions.unions).into_iter().collect::<BTreeMap<_, _>>() {
         if !include(&name) {
             continue;
         }
-        let mut members =
-            vec![r#"{ kind: "Unknown"; discriminant: number; data: Uint8Array }"#.to_owned()];
-        for variant in &union.variants {
-            members.push(format!(
-                "{{ kind: {}; value: {} }}",
-                string_literal(&variant.name),
-                type_expr(&variant.payload, schemas, scope)
-            ));
-        }
-        emit_type_union(out, &type_name(scope, &name), &members);
-        export_type(out, &name);
+        let mut ms = vec![r#"{ kind: "Unknown"; discriminant: number; data: Uint8Array }"#.into()];
+        ms.extend(
+            u.variants.iter().map(|v| format!("{{ kind: {}; value: {} }}", string_literal(&v.name), type_expr(&v.payload, schemas, scope))),
+        );
+        emit_type_union(out, &type_name(scope, &name), &ms);
+        export_ty(out, &name);
     }
     if out.len() != start {
         out.push('\n');
     }
 }
 
-fn emit_type_union(out: &mut String, name: &str, members: &[String]) {
-    let joined = members.join(" | ");
-    let line = format!("type {name} = {joined};");
-    if line.len() <= PRINT_WIDTH {
-        writeln!(out, "{line}").unwrap();
-    } else {
-        writeln!(out, "type {name} =").unwrap();
-        for (index, member) in members.iter().enumerate() {
-            let end = if index + 1 == members.len() { ";" } else { "" };
-            writeln!(out, "  | {member}{end}").unwrap();
-        }
-    }
-}
-
-fn default_plan(value: &DefaultValue, schema: &ResolvedSchema) -> Value {
-    let child = |value| default_plan(value, schema);
+fn default_plan(value: &DefaultValue, schema: &ResolvedSchema) -> TsDefault {
+    let child = |v| default_plan(v, schema);
     match value {
-        DefaultValue::None | DefaultValue::Struct => Value::Null,
-        DefaultValue::Bool(value) => json!(value),
-        DefaultValue::Int(value) => json!(["integer", value.to_string()]),
-        DefaultValue::Float(value) => json!(value),
-        DefaultValue::Str(value) => json!(value),
-        DefaultValue::Array(items) | DefaultValue::Tuple(items) => {
-            json!(["items", items.iter().map(child).collect::<Vec<_>>()])
-        }
-        DefaultValue::Map(items) => {
-            json!([
-                "pairs",
-                items
-                    .iter()
-                    .map(|(key, value)| [child(key), child(value)])
-                    .collect::<Vec<_>>()
-            ])
-        }
-        DefaultValue::FixedBytes(bytes) => json!(["bytes", bytes]),
-        DefaultValue::Repeat(value) => json!(["repeat", child(value)]),
+        DefaultValue::None | DefaultValue::Struct => TsDefault::Null,
+        DefaultValue::Bool(b) => TsDefault::Bool(*b),
+        DefaultValue::Int(n) => TsDefault::Integer(*n),
+        DefaultValue::Float(f) => TsDefault::Float(*f),
+        DefaultValue::Str(s) => TsDefault::Str(s.clone()),
+        DefaultValue::Array(xs) | DefaultValue::Tuple(xs) => TsDefault::Items(xs.iter().map(child).collect()),
+        DefaultValue::Map(ps) => TsDefault::Pairs(ps.iter().map(|(k, v)| (child(k), child(v))).collect()),
+        DefaultValue::FixedBytes(b) => TsDefault::Bytes(b.clone()),
+        DefaultValue::Repeat(v) => TsDefault::Repeat(Box::new(child(v))),
         DefaultValue::EnumVariant { ty_name, variant } => {
-            let latest = latest_by_name(&schema.enums.enums);
-            let code = latest
+            let code = latest_by_name(&schema.enums.enums)
                 .get(ty_name)
-                .and_then(|(_, en)| en.variants.iter().find(|v| v.name == *variant))
+                .and_then(|(_, e)| e.variants.iter().find(|v| v.name == *variant))
                 .map_or(0, |v| v.wire_value);
-            json!(code)
+            TsDefault::Integer(code as i128)
         }
-        DefaultValue::BitsetLiteral { ty_name, kvs } => {
-            let latest = latest_by_name(&schema.bitsets.bitsets);
-            let mut bytes = Vec::new();
-            if let Some((_, bitset)) = latest.get(ty_name) {
-                bytes.resize(bitset.byte_width(), 0);
-                for (name, enabled) in kvs {
-                    if *enabled
-                        && let Some(bit) = bitset.variants.iter().position(|v| v.name == *name)
-                    {
-                        bytes[bit / 8] |= 1u8 << (bit % 8);
-                    }
-                }
-            }
-            json!(["bytes", bytes])
-        }
+        DefaultValue::BitsetLiteral { ty_name, kvs } => TsDefault::Bytes(bitset_literal_bytes(ty_name, kvs, schema).unwrap_or_default()),
     }
 }
 
-fn descriptor(ty: &ResolvedTypeRef, schema: &ResolvedSchema) -> Value {
+fn descriptor(ty: &ResolvedTypeRef, schema: &ResolvedSchema) -> Result<WireType, Error> {
     use ResolvedTypeRef::*;
-    let child = |ty| descriptor(ty, schema);
-    match ty {
-        Scalar(id) if is_primitive(&id.name) => json!(normalize_type(&id.name)),
-        Scalar(id) => json!([
-            "record",
-            id_key(id),
-            id_key(newest_id(&schema.types.types, id))
-        ]),
+    let child = |t| descriptor(t, schema);
+    Ok(match ty {
+        Scalar(id) => primitive_info(&id.name).map_or_else(
+            || WireType::Record { wire: id_key(id), current: id_key(newest_id(&schema.types.types, id)) },
+            |p| WireType::Primitive(p.canonical),
+        ),
         Enum(id, width) => {
-            let latest = &schema.enums.enums[newest_id(&schema.enums.enums, id)];
-            let historical = &schema.enums.enums[id];
-            let values: Vec<_> = latest.variants.iter().map(|v| v.wire_value).collect();
-            let max = historical
-                .variants
-                .iter()
-                .map(|v| v.wire_value)
-                .max()
-                .unwrap_or(0);
-            json!(["enum", width, values, max])
+            let (latest, hist) = (&schema.enums.enums[newest_id(&schema.enums.enums, id)], &schema.enums.enums[id]);
+            WireType::Enum {
+                width: *width,
+                valid: latest.variants.iter().map(|v| v.wire_value).collect(),
+                max: hist.variants.iter().map(|v| v.wire_value).max().unwrap_or(0),
+            }
         }
-        Bitset(id, width) => {
-            let latest = &schema.bitsets.bitsets[newest_id(&schema.bitsets.bitsets, id)];
-            json!(["bits", width, latest.byte_width()])
-        }
+        Bitset(id, width) => WireType::Bits {
+            wire_width: *width,
+            current_width: schema.bitsets.bitsets[newest_id(&schema.bitsets.bitsets, id)].byte_width(),
+        },
         Union(id) => {
-            let latest = &schema.unions.unions[newest_id(&schema.unions.unions, id)];
-            let historical = &schema.unions.unions[id];
-            let variants = |source: &crate::schema::ir::ir_types::ResolvedUnion| {
-                source
-                    .variants
+            let (latest, hist) = (&schema.unions.unions[newest_id(&schema.unions.unions, id)], &schema.unions.unions[id]);
+            let build = |src: &crate::schema::ir::ir_types::ResolvedUnion| -> Result<Vec<_>, Error> {
+                src.variants
                     .iter()
                     .map(|v| {
-                        let name = latest
-                            .variants
-                            .iter()
-                            .find(|latest| latest.discriminant == v.discriminant)
-                            .map_or(v.name.as_str(), |latest| &latest.name);
-                        json!([v.discriminant, name, descriptor(&v.payload, schema)])
+                        let name =
+                            latest.variants.iter().find(|l| l.discriminant == v.discriminant).map_or(v.name.as_str(), |l| &l.name).into();
+                        Ok(UnionVariantPlan { discriminant: v.discriminant, name, payload: descriptor(&v.payload, schema)? })
                     })
-                    .collect::<Vec<_>>()
+                    .collect()
             };
-            json!([
-                "union",
-                historical.discriminant_width(),
-                variants(historical),
-                variants(latest)
-            ])
+            WireType::Union { width: hist.discriminant_width(), wire_variants: build(hist)?, current_variants: build(latest)? }
         }
-        Array(inner) => json!(["array", child(inner), null]),
-        FixedArray(inner, count) => json!(["array", child(inner), count]),
-        DeltaArray(inner) => json!(["delta", child(inner), null]),
-        FixedDeltaArray(inner, count) => json!(["delta", child(inner), count]),
-        FixedString(count) => json!(["bytes", count]),
-        Map(key, value) => json!(["map", child(key), child(value), null]),
-        FixedMap(key, value, count) => json!(["map", child(key), child(value), count]),
-        Tuple(items) => json!(["tuple", items.iter().map(child).collect::<Vec<_>>()]),
-        VFloat {
-            min, step, backing, ..
-        } => json!(["vfloat", min, step, backing.wire_size()]),
-        Optional(inner) => json!(["optional", child(inner)]),
-        Boxed(inner) => json!(["box", child(inner)]),
-        Constrained { inner, min, max } => json!(["constraint", child(inner), min, max]),
-        Interned(_) => json!("intern"),
-        ImportedSchema { alias, version, .. } => json!(["import", alias, version.to_string()]),
-    }
-}
-
-fn field_plan(field: &FieldIR, schema: &ResolvedSchema, cast: bool) -> Value {
-    json!({
-        "id": field.id.0.to_string(),
-        "name": field.name,
-        "ty": descriptor(&field.ty, schema),
-        "default": field.default.as_ref().map(|value| default_plan(value, schema)),
-        "seek": field.seekable,
-        "lazy": field.lazy,
-        "cast": cast,
+        Array(t) => WireType::Array { item: Box::new(child(t)?), count: None },
+        FixedArray(t, n) => WireType::Array { item: Box::new(child(t)?), count: Some(*n) },
+        DeltaArray(t) => WireType::Delta { item: Box::new(child(t)?), count: None },
+        FixedDeltaArray(t, n) => WireType::Delta { item: Box::new(child(t)?), count: Some(*n) },
+        FixedString(n) => WireType::Bytes(*n),
+        Map(k, v) => WireType::Map { key: Box::new(child(k)?), value: Box::new(child(v)?), count: None },
+        FixedMap(k, v, n) => WireType::Map { key: Box::new(child(k)?), value: Box::new(child(v)?), count: Some(*n) },
+        Tuple(xs) => WireType::Tuple(xs.iter().map(child).collect::<Result<_, _>>()?),
+        VFloat { min, step, backing, .. } => WireType::VFloat { min: *min, step: *step, width: backing.wire_size() },
+        Optional(t) => WireType::Optional(Box::new(child(t)?)),
+        Boxed(t) => WireType::Boxed(Box::new(child(t)?)),
+        Constrained { inner, min, max } => WireType::Constraint { inner: Box::new(child(inner)?), min: *min, max: *max },
+        Interned(_) => WireType::Primitive("intern"),
+        ImportedSchema { alias, version, .. } => {
+            WireType::Import { alias: alias.clone(), version: u64::try_from(*version).map_err(|_| Error::Version(*version))? }
+        }
     })
 }
 
-fn tail_plan(tail: Option<crate::schema::ir::layout::Tail>) -> Value {
-    use crate::schema::ir::layout::Tail;
-    match tail {
-        Some(Tail::String) => json!(["string"]),
-        Some(Tail::FixedItems(width)) => json!(["fixedItems", width]),
-        Some(Tail::Strings(count)) => json!(["strings", count]),
-        None => Value::Null,
-    }
+fn field_plan(f: &FieldIR, schema: &ResolvedSchema, cast: bool) -> Result<FieldPlan, Error> {
+    Ok(FieldPlan {
+        id: f.id.0,
+        name: f.name.clone(),
+        ty: descriptor(&f.ty, schema)?,
+        default: f.default.as_ref().map_or(TsDefault::Null, |v| default_plan(v, schema)),
+        seek: f.seekable,
+        lazy: f.lazy,
+        cast,
+        tail: None,
+    })
 }
 
-fn schema_plan(schema: &ResolvedSchema, schemas: &[&ResolvedSchema]) -> Result<Value, Error> {
-    let fixed_sizes = super::envelope::fixed_payload_sizes(schema);
-    let mut widths = crate::schema::ir::layout::FixedWidths {
-        records: &schema.types.types,
-        cached_records: Default::default(),
-    };
-    let records: BTreeMap<_, _> = schema
+fn schema_plan(schema: &ResolvedSchema, schemas: &[&ResolvedSchema]) -> Result<SchemaPlan, Error> {
+    let fixed_sizes = fixed_payload_sizes(schema);
+    let mut widths = crate::schema::ir::layout::FixedWidths { records: &schema.types.types, cached_records: Default::default() };
+    let map_fields = |fields: &[FieldIR]| fields.iter().map(|f| field_plan(f, schema, false)).collect::<Result<Vec<_>, _>>();
+    let records =
+        schema.types.types.iter().map(|(k, r)| Ok((id_key(k), map_fields(&r.fields)?))).collect::<Result<BTreeMap<_, _>, Error>>()?;
+    let bounded = schema
         .types
         .types
         .iter()
-        .map(|(key, record)| {
-            (
-                id_key(key),
-                record
-                    .fields
-                    .iter()
-                    .map(|field| field_plan(field, schema, false))
-                    .collect::<Vec<_>>(),
-            )
+        .filter_map(|(k, r)| {
+            let l = r.bounded.as_ref()?;
+            Some((|| -> Result<_, Error> {
+                let mut fs = map_fields(&l.fields)?;
+                fs.last_mut().unwrap().tail = Some(l.tail);
+                Ok((id_key(k), fs))
+            })())
         })
-        .collect();
-    let bounded: BTreeMap<_, _> = schema
-        .types
-        .types
-        .iter()
-        .filter_map(|(key, record)| {
-            let layout = record.bounded.as_ref()?;
-            let mut fields: Vec<_> = layout
-                .fields
-                .iter()
-                .map(|field| field_plan(field, schema, false))
-                .collect();
-            fields.last_mut().unwrap()["tail"] = tail_plan(Some(layout.tail));
-            Some((id_key(key), fields))
-        })
-        .collect();
-    let imports: BTreeMap<_, _> = schema
-        .imports
-        .iter()
-        .map(|(alias, child)| (alias, scope_of(schemas, child)))
-        .collect();
+        .collect::<Result<BTreeMap<_, _>, Error>>()?;
+    let imports = schema.imports.iter().map(|(a, c)| (a.clone(), scope_of(schemas, c))).collect();
     let mut roots = BTreeMap::new();
-    for (resolved, version) in schema.versions.iter().zip(&schema.lineage.versions) {
-        let number = u64::try_from(version.version).map_err(|_| Error::Version(version.version))?;
-        let fields: Vec<_> = version
+    for (resolved, ver) in schema.versions.iter().zip(&schema.lineage.versions) {
+        let num = u64::try_from(ver.version).map_err(|_| Error::Version(ver.version))?;
+        let mut fields = ver
             .fields
             .iter()
-            .enumerate()
-            .map(|(index, field)| {
-                let source = resolved
-                    .fields
-                    .iter()
-                    .find(|src| src.id == field.field_id)
-                    .unwrap();
-                let mut plan = field_plan(
-                    source,
-                    schema,
-                    matches!(field.mapping, FieldMapping::Cast { .. }),
-                );
-                if index + 1 == version.fields.len() {
-                    plan["tail"] = tail_plan(version.tail);
-                }
-                plan
+            .map(|f| {
+                let src = resolved.fields.iter().find(|s| s.id == f.field_id).unwrap();
+                field_plan(src, schema, matches!(f.mapping, FieldMapping::Cast { .. }))
             })
-            .collect();
-        // Reserve the required fixed-width bytes plus room for variable fields.
-        // Bound the upfront allocation even when a schema declares huge fields.
-        let initial_capacity = if fixed_sizes.contains_key(&version.version) {
-            None
-        } else {
-            let fixed = version.fields.iter().fold(0u32, |sum, field| {
-                if field.lazy {
-                    sum
-                } else {
-                    sum.saturating_add(widths.of(&field.source_ty).unwrap_or(0))
-                }
-            });
-            let frame_floor =
-                fixed.saturating_add(super::envelope::version_bytes(number).len() as u32 + 4);
-            (frame_floor > 128).then(|| {
-                (frame_floor.min(64 * 1024) + 128)
-                    .next_multiple_of(64)
-                    .min(64 * 1024)
+            .collect::<Result<Vec<_>, _>>()?;
+        if let Some(last) = fields.last_mut() {
+            last.tail = ver.tail;
+        }
+        let initial_capacity = (!fixed_sizes.contains_key(&ver.version))
+            .then(|| {
+                let fixed =
+                    ver.fields.iter().fold(0u32, |s, f| if f.lazy { s } else { s.saturating_add(widths.of(&f.source_ty).unwrap_or(0)) });
+                let floor = fixed.saturating_add(version_bytes(num).len() as u32 + 4);
+                (floor > 128).then(|| (floor.min(65536) + 128).next_multiple_of(64).min(65536))
             })
-        };
+            .flatten();
         roots.insert(
-            number.to_string(),
-            json!({
-                "fields": fields,
-                "intern": version_uses_intern(schema, &version.fields),
-                "fixedSize": fixed_sizes.get(&version.version),
-                "initialCapacity": initial_capacity,
-            }),
+            num,
+            RootPlan {
+                fields,
+                intern: version_uses_intern(schema, &ver.fields),
+                fixed_size: fixed_sizes.get(&ver.version).map(|&s| s as u64),
+                initial_capacity,
+            },
         );
     }
-    Ok(
-        json!({ "latest": schema.lineage.latest_version.to_string(), "roots": roots, "records": records, "bounded": bounded, "imports": imports }),
-    )
+    Ok(SchemaPlan {
+        latest: u64::try_from(schema.lineage.latest_version).map_err(|_| Error::Version(schema.lineage.latest_version))?,
+        roots,
+        records,
+        bounded,
+        imports,
+    })
 }

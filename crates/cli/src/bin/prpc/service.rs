@@ -24,19 +24,13 @@ pub enum Schema<'a> {
 }
 
 // Preserve inline schema text, using tokens to find braces and import paths.
-static TOKEN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"//[^\r\n]*|"(?:\\[^\r\n]|[^"\\\r\n])*"|->|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|[^\s]"#)
-        .unwrap()
-});
-static IDENTIFIER: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z_0-9]*$").unwrap());
-pub static WORD_BOUNDARY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"([a-z0-9])([A-Z])").unwrap());
+static TOKEN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"//[^\r\n]*|"(?:\\[^\r\n]|[^"\\\r\n])*"|->|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|[^\s]"#).unwrap());
+static IDENTIFIER: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[A-Za-z_][A-Za-z_0-9]*$").unwrap());
+static WORD_BOUNDARY: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"([a-z0-9])([A-Z])").unwrap());
 
 fn tokens(source: &str) -> impl Iterator<Item = regex::Match<'_>> {
-    TOKEN
-        .find_iter(source)
-        .filter(|m| !m.as_str().starts_with("//"))
+    TOKEN.find_iter(source).filter(|m| !m.as_str().starts_with("//"))
 }
 
 struct Parser<'a> {
@@ -56,17 +50,11 @@ impl<'a> Parser<'a> {
     }
 
     fn peek_offset(&mut self) -> usize {
-        self.tokens
-            .peek()
-            .map_or(self.source.len(), regex::Match::start)
+        self.tokens.peek().map_or(self.source.len(), regex::Match::start)
     }
 
     fn error_at(&self, message: &str, offset: usize) -> String {
-        let line = self.source.as_bytes()[..offset]
-            .iter()
-            .filter(|&&b| b == b'\n')
-            .count()
-            + 1;
+        let line = self.source.as_bytes()[..offset].iter().filter(|&&b| b == b'\n').count() + 1;
         format!("{}:{line}: {message}", self.file.display())
     }
 
@@ -88,10 +76,7 @@ impl<'a> Parser<'a> {
     }
 
     fn string(&mut self) -> Result<String, String> {
-        let token = self
-            .peek()
-            .filter(|text| text.starts_with('"'))
-            .ok_or_else(|| self.error("Expected a quoted string"))?;
+        let token = self.peek().filter(|text| text.starts_with('"')).ok_or_else(|| self.error("Expected a quoted string"))?;
         let value = serde_json::from_str(token).map_err(|_| self.error("Invalid quoted string"))?;
         self.tokens.next();
         Ok(value)
@@ -120,9 +105,7 @@ impl<'a> Parser<'a> {
         let mut names = HashSet::new();
         while self.peek().is_some_and(|token| token != "}") {
             if self.peek() != Some("unary") {
-                return Err(
-                    self.error("Expected a unary method. Streaming methods are not supported")
-                );
+                return Err(self.error("Expected a unary method. Streaming methods are not supported"));
             }
             self.take("unary")?;
             let offset = self.peek_offset();
@@ -152,13 +135,7 @@ impl<'a> Parser<'a> {
             if http_get {
                 self.take("http_get")?;
             }
-            methods.push(Method {
-                name,
-                id,
-                request,
-                response,
-                http_get,
-            });
+            methods.push(Method { name, id, request, response, http_get });
         }
         self.take("}")?;
         if methods.is_empty() {
@@ -169,11 +146,7 @@ impl<'a> Parser<'a> {
 }
 
 pub fn parse<'a>(file: &'a Path, source: &'a str) -> Result<Service<'a>, String> {
-    let mut parser = Parser {
-        tokens: tokens(source).collect::<Vec<_>>().into_iter().peekable(),
-        file,
-        source,
-    };
+    let mut parser = Parser { tokens: tokens(source).collect::<Vec<_>>().into_iter().peekable(), file, source };
     let mut service = None;
     let mut schemas = HashMap::new();
     while let Some(token) = parser.tokens.next() {
@@ -184,15 +157,9 @@ pub fn parse<'a>(file: &'a Path, source: &'a str) -> Result<Service<'a>, String>
                     return Err(parser.error("Expected a .pojoc import"));
                 }
                 parser.take("as")?;
-                (
-                    parser.identifier()?,
-                    Schema::File(file.with_file_name(path)),
-                )
+                (parser.identifier()?, Schema::File(file.with_file_name(path)))
             }
-            "schema" => (
-                parser.identifier()?,
-                Schema::Inline(parser.schema(token.start())?),
-            ),
+            "schema" => (parser.identifier()?, Schema::Inline(parser.schema(token.start())?)),
             "service" => {
                 if service.is_some() {
                     return Err(parser.error_at("Expected only one service", token.start()));
@@ -207,9 +174,7 @@ pub fn parse<'a>(file: &'a Path, source: &'a str) -> Result<Service<'a>, String>
                 if !path.starts_with('/')
                     || path.len() < 2
                     || path.contains("//")
-                    || !path
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b"_/-".contains(&b))
+                    || !path.bytes().all(|b| b.is_ascii_alphanumeric() || b"_/-".contains(&b))
                 {
                     return Err(parser.error("Expected an absolute service URL path"));
                 }
@@ -228,26 +193,14 @@ pub fn parse<'a>(file: &'a Path, source: &'a str) -> Result<Service<'a>, String>
     for method in &methods {
         for name in [method.request, method.response] {
             if !schemas.contains_key(name) {
-                return Err(parser.error(&format!(
-                    "Method '{}' uses unknown schema '{name}'",
-                    method.name
-                )));
+                return Err(parser.error(&format!("Method '{}' uses unknown schema '{name}'", method.name)));
             }
         }
     }
-    Ok(Service {
-        name,
-        path,
-        methods,
-        schemas,
-    })
+    Ok(Service { name, path, methods, schemas })
 }
 
-pub fn rewrite_imports(
-    source: &str,
-    directory: &Path,
-    inline: &HashSet<String>,
-) -> Result<String, serde_json::Error> {
+pub fn rewrite_imports(source: &str, directory: &Path, inline: &HashSet<String>) -> Result<String, serde_json::Error> {
     let mut output = String::new();
     let mut start = 0;
     let mut tokens = tokens(source).peekable();

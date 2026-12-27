@@ -98,3 +98,31 @@ test("v1 requires payload codecs and rejects wire revisions 2 and 3", async () =
     }
   });
 });
+
+test("connect and attach enforce custom bodyLimit and bound failure codes", async () => {
+  const codec = pojocCodec(generated);
+  const service = defineService("/payload", { echo: unary(codec, codec) });
+  const largeValue = { id: 1, name: "a".repeat(6000) };
+  const server = createServer();
+  const listener = service.attach(server, { echo: (v) => v }, { bodyLimit: 16384 });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const url = new URL(`ws://127.0.0.1:${server.address().port}/payload`);
+    // Default bodyLimit (4096) rejects large outbound payload.
+    const defaultClient = await service.connect(url);
+    await assert.rejects(defaultClient.echo(largeValue), { code: "body_too_large" });
+    defaultClient.connection.close();
+
+    // Matching custom bodyLimit succeeds for payloads > 4096 bytes.
+    const largeClient = await service.connect(url, { bodyLimit: 16384 });
+    assert.deepEqual(await largeClient.echo(largeValue), largeValue);
+    largeClient.connection.close();
+  } finally {
+    for (const socket of listener.clients) socket.terminate();
+    await Promise.all([
+      new Promise((resolve) => listener.close(resolve)),
+      new Promise((resolve) => server.close(resolve)),
+    ]);
+  }
+});

@@ -1,0 +1,8 @@
+schema BatchCompactSeq {
+  version 1 {
+    fields {
+      ids: [u32](delta)
+      names: [string]
+    }
+  }
+}

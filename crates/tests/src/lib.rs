@@ -1,3 +1,4 @@
+#[cfg(feature = "compare-benches")]
 macro_rules! generated {
     ($vis:vis $name:ident, $path:literal) => {
         $vis mod $name {
@@ -15,9 +16,13 @@ macro_rules! generated_strict {
     };
 }
 
+#[cfg(feature = "compare-benches")]
 generated!(pub proto_player,  "/proto_player.rs");
+#[cfg(feature = "compare-benches")]
 generated!(pub player_capnp,  "/schemas/player_capnp.rs");
+#[cfg(feature = "compare-benches")]
 generated!(flatbuf, "/flatbuf.rs");
+#[cfg(feature = "compare-benches")]
 generated!(pub player_bebop,  "/bebop-schema/player.rs");
 generated_strict!(pub pojoc_player, "/pojoc_player.rs");
 generated_strict!(pub pojoc_edge,   "/pojoc_edge.rs");
@@ -41,13 +46,19 @@ generated_strict!(pub pojoc_fixed_envelope, "/pojoc_fixed_envelope.rs");
 generated_strict!(pub pojoc_wire_tail, "/pojoc_wire_tail.rs");
 generated_strict!(pub pojoc_wire_tail_union, "/pojoc_wire_tail_union.rs");
 
+#[cfg(feature = "compare-benches")]
 pub use flatbuf::fb_player;
 pub mod stdio_rkyv;
 
+#[cfg(feature = "compare-benches")]
 generated!(pub proto_intern_bench, "/proto_intern_bench.rs");
+#[cfg(feature = "compare-benches")]
 generated!(pub intern_bench_capnp, "/schemas/intern_bench_capnp.rs");
+#[cfg(feature = "compare-benches")]
 generated!(flatbuf_intern_bench, "/flatbuf_intern_bench.rs");
+#[cfg(feature = "compare-benches")]
 generated!(pub intern_bench_bebop, "/bebop-schema/intern_bench.rs");
 generated_strict!(pub pojoc_intern_bench, "/pojoc_intern_bench.rs");
 
+#[cfg(feature = "compare-benches")]
 pub use flatbuf_intern_bench::fb_intern_bench;

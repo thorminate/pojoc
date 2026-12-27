@@ -1931,3 +1931,110 @@ schema Dup {
     assert!(err.to_string().contains("field 'a' is defined twice"));
     assert!(!err.to_string().contains("invalid syntax"));
 }
+
+#[test]
+fn rejects_lone_slash_token() {
+    let src = r#"
+schema Slash {
+  /
+  version 1 {
+    fields { a: i32 }
+  }
+}
+"#;
+    assert!(parse_schema(src).is_err());
+}
+
+#[test]
+fn rejects_duplicate_import_alias() {
+    let src = r#"
+schema DupImport {
+  import "a.pojoc" as Dep
+  import "b.pojoc" as Dep
+  version 1 {
+    fields { a: i32 }
+  }
+}
+"#;
+    let err = parse_schema(src).unwrap_err();
+    assert!(err.to_string().contains("duplicate import alias"), "{err}");
+}
+
+#[test]
+fn rejects_non_increasing_versions() {
+    let src = r#"
+schema OutOfOrder {
+  version 2 {
+    fields { a: i32 }
+  }
+  version 1 {
+    diff { + b: i32 = 0 }
+  }
+}
+"#;
+    let err = parse_schema(src).unwrap_err();
+    assert!(
+        err.to_string().contains("greater than"),
+        "expected version ordering error, got: {err}"
+    );
+}
+
+#[test]
+fn rejects_trailing_tokens_after_schema() {
+    let src = r#"
+schema Trailing {
+  version 1 {
+    fields { a: i32 }
+  }
+}
+garbage
+"#;
+    let err = parse_schema(src).unwrap_err();
+    assert!(err.to_string().contains("expected end of file"), "{err}");
+}
+
+#[test]
+fn rejects_missing_intermediate_imported_version() {
+    let imported_src = r#"
+schema Child {
+  version 1 {
+    fields { x: i32 }
+  }
+  version 3 {
+    diff { + y: i32 = 0 }
+  }
+}
+"#;
+    let root_src = r#"
+schema Parent {
+  import "child.pojoc" as Child
+  version 1 {
+    fields { child: Child@2 }
+  }
+}
+"#;
+    let child = analyze_schema(&parse_schema(imported_src).unwrap()).unwrap();
+    let parent_ast = parse_schema(root_src).unwrap();
+    let mut imports = std::collections::HashMap::new();
+    imports.insert("Child".to_string(), std::sync::Arc::new(child));
+    let mut analyzer = pojoc_build::schema::ir::analyzer::SchemaAnalyzer::new(&parent_ast, imports);
+    assert!(analyzer.run().is_err());
+}
+
+#[test]
+fn compile_preserves_multi_dot_filename() {
+    let dir = std::env::temp_dir().join(format!("pojoc-multi-dot-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let schema_path = dir.join("player.v2.pojoc");
+    let out_dir = dir.join("out");
+    std::fs::write(
+        &schema_path,
+        "schema Player { version 1 { fields { id: u32 } } }\n",
+    )
+    .unwrap();
+    let out = pojoc_build::compile(&schema_path, &out_dir).unwrap();
+    assert_eq!(out, out_dir.join("player.v2.rs"));
+    assert!(out.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

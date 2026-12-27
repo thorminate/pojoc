@@ -1,29 +1,17 @@
-use crate::completion::{
-    BlockKind, SchemaIndex, Tok, cursor_in_line_comment, scan, tokenize_prefix,
-};
-use pojoc_build::core::types::TypeId;
-use pojoc_build::schema::ast::TypeAst;
-use pojoc_build::schema::ir::ir_types;
-use pojoc_build::schema::ir::ir_types::*;
-use pojoc_build::schema::render::{
-    render_default_value, render_modifiers, render_type_ref, rust_type_to_schema,
-};
+use crate::completion::{BlockKind, DeclKind, SchemaIndex, Tok, cursor_in_line_comment, scan, tokenize_prefix};
+use pojoc_compiler::core::types::TypeId;
+use pojoc_compiler::schema::ast::TypeAst;
+use pojoc_compiler::schema::ir::ir_types::{self, FieldIR, ResolvedConst, ResolvedSchema};
+use pojoc_compiler::schema::render::{render_default_value, render_modifiers, render_type_ref, rust_type_to_schema};
 use std::collections::HashMap;
 
-/// what identifier the cursor is resolved to point at
 enum HoverTarget {
     Schema,
-    Type(String),
-    Enum(String),
-    Union(String),
-    Bitset(String),
+    Decl(DeclKind, String),
     Field { owner: Option<String>, name: String },
     Variant { owner: String, name: String },
 }
 
-/// resolves hover markdown for the identifier under offset, plus its byte range.
-/// falls back to doc-comment-only hover from the raw AST index when there's no
-/// last-successful `resolved` schema to pull richer signatures from
 pub fn hover_for_position(
     text: &str,
     offset: usize,
@@ -34,409 +22,225 @@ pub fn hover_for_position(
         return None;
     }
     let (word, start, end) = word_at(text, offset)?;
-    let prefix = &text[..start];
-    let tokens = tokenize_prefix(prefix);
-    let state = scan(&tokens);
+    let state = scan(&tokenize_prefix(&text[..start]));
     let target = classify(&word, &state.pending, &state.stack, idx, resolved)?;
-    let markdown = render_hover(target, idx, resolved)?;
-    Some((markdown, start, end))
+    Some((render_hover(target, idx, resolved)?, start, end))
 }
 
-fn word_at(text: &str, offset: usize) -> Option<(String, usize, usize)> {
-    let bytes = text.as_bytes();
-    let offset = offset.min(bytes.len());
-    let is_ident = |b: u8| (b as char).is_alphanumeric() || b == b'_';
-
-    let mut start = offset;
-    while start > 0 && is_ident(bytes[start - 1]) {
-        start -= 1;
-    }
-    let mut end = offset;
-    while end < bytes.len() && is_ident(bytes[end]) {
-        end += 1;
-    }
-    if start == end {
-        return None;
-    }
-    Some((text[start..end].to_string(), start, end))
+pub(crate) fn word_at(text: &str, offset: usize) -> Option<(String, usize, usize)> {
+    let off = text.floor_char_boundary(offset);
+    let is_id = |c: char| c.is_alphanumeric() || c == '_';
+    let start = text[..off].char_indices().rev().take_while(|&(_, c)| is_id(c)).last().map_or(off, |(i, _)| i);
+    let end = text[off..].char_indices().take_while(|&(_, c)| is_id(c)).last().map_or(off, |(i, c)| off + i + c.len_utf8());
+    (start != end).then(|| (text[start..end].into(), start, end))
 }
 
-fn classify(
-    word: &str,
-    pending: &[Tok],
-    stack: &[BlockKind],
-    idx: &SchemaIndex,
-    resolved: Option<&ResolvedSchema>,
-) -> Option<HoverTarget> {
-    // preceded by a declaring keyword, so this word is the name being declared
+fn classify(word: &str, pending: &[Tok], stack: &[BlockKind], idx: &SchemaIndex, resolved: Option<&ResolvedSchema>) -> Option<HoverTarget> {
     if let Some(Tok::Ident(k)) = pending.last() {
         match k.as_str() {
-            "type" => return Some(HoverTarget::Type(word.to_string())),
-            "enum" => return Some(HoverTarget::Enum(word.to_string())),
-            "union" => return Some(HoverTarget::Union(word.to_string())),
-            "bitset" => return Some(HoverTarget::Bitset(word.to_string())),
+            "type" => return Some(HoverTarget::Decl(DeclKind::Type, word.into())),
+            "enum" => return Some(HoverTarget::Decl(DeclKind::Enum, word.into())),
+            "union" => return Some(HoverTarget::Decl(DeclKind::Union, word.into())),
+            "bitset" => return Some(HoverTarget::Decl(DeclKind::Bitset, word.into())),
             "schema" => return Some(HoverTarget::Schema),
             _ => {}
         }
     }
-
-    // Owner::Variant access (default values, discriminant literals, etc)
     if let [.., Tok::Ident(owner), Tok::DoubleColon] = pending {
-        return Some(HoverTarget::Variant {
-            owner: owner.clone(),
-            name: word.to_string(),
-        });
+        return Some(HoverTarget::Variant { owner: owner.clone(), name: word.into() });
     }
-
-    // declaration position: first token on the line, no `:` yet — past the
-    // colon means we're in a type annotation, i.e. a reference not a declaration
-    let past_colon = pending.iter().any(|t| matches!(t, Tok::Punct(':')));
-    if !past_colon {
+    if !pending.contains(&Tok::Punct(':')) {
         match stack.last() {
-            Some(BlockKind::TypeDef(owner)) => {
-                return Some(HoverTarget::Field {
-                    owner: Some(owner.clone()),
-                    name: word.to_string(),
-                });
+            Some(BlockKind::TypeDef(o)) => {
+                return Some(HoverTarget::Field { owner: Some(o.clone()), name: word.into() });
             }
-            Some(BlockKind::Fields) | Some(BlockKind::Diff) => {
-                return Some(HoverTarget::Field {
-                    owner: None,
-                    name: word.to_string(),
-                });
+            Some(BlockKind::Fields | BlockKind::Diff) => {
+                return Some(HoverTarget::Field { owner: None, name: word.into() });
             }
-            Some(BlockKind::EnumDef(owner))
-            | Some(BlockKind::UnionDef(owner))
-            | Some(BlockKind::BitsetDef(owner)) => {
-                return Some(HoverTarget::Variant {
-                    owner: owner.clone(),
-                    name: word.to_string(),
-                });
+            Some(BlockKind::EnumDef(o) | BlockKind::UnionDef(o) | BlockKind::BitsetDef(o)) => {
+                return Some(HoverTarget::Variant { owner: o.clone(), name: word.into() });
             }
             _ => {}
         }
     }
-
-    // fallback: bare reference anywhere, one shared namespace so name match is unambiguous
-    if idx.type_names.contains(word) {
-        return Some(HoverTarget::Type(word.to_string()));
+    if let Some(&kind) = idx.decls.get(word) {
+        return Some(HoverTarget::Decl(kind, word.into()));
     }
-    if idx.enum_names.contains(word) {
-        return Some(HoverTarget::Enum(word.to_string()));
+    if resolved.is_some_and(|r| r.types.types.keys().any(|id| id.name == word)) {
+        return Some(HoverTarget::Decl(DeclKind::Type, word.into()));
     }
-    if idx.union_names.contains(word) {
-        return Some(HoverTarget::Union(word.to_string()));
-    }
-    if idx.bitset_names.contains(word) {
-        return Some(HoverTarget::Bitset(word.to_string()));
-    }
-
-    // monomorphized generic name, only exists as a resolved TypeId, not in idx.*_names
-    if let Some(r) = resolved
-        && r.types.types.keys().any(|id| id.name == word)
-    {
-        return Some(HoverTarget::Type(word.to_string()));
-    }
-
-    // last resort: bare variant name, no Owner:: qualifier, best-effort match
-    idx.variant_docs
-        .keys()
-        .find(|(_, v)| v == word)
-        .map(|(owner, _)| HoverTarget::Variant {
-            owner: owner.clone(),
-            name: word.to_string(),
-        })
+    idx.variant_docs.keys().find(|(_, v)| v == word).map(|(o, _)| HoverTarget::Variant { owner: o.clone(), name: word.into() })
 }
 
-fn latest_by_name<'a, V>(map: &'a HashMap<TypeId, V>, name: &str) -> Option<&'a V> {
+fn latest<'a, V>(map: &'a HashMap<TypeId, V>, name: &str) -> Option<&'a V> {
     ir_types::latest_by_name(map).get(name).map(|(_, v)| *v)
 }
 
-fn render_hover(
-    target: HoverTarget,
-    idx: &SchemaIndex,
-    resolved: Option<&ResolvedSchema>,
-) -> Option<String> {
+fn render_hover(target: HoverTarget, idx: &SchemaIndex, resolved: Option<&ResolvedSchema>) -> Option<String> {
     match target {
-        HoverTarget::Schema => {
+        HoverTarget::Schema => resolved
+            .and_then(|r| {
+                let l = r.versions.last()?;
+                Some(md_doc(&render_type_sig(&r.name_hint, &l.fields, &l.const_fields), &r.doc))
+            })
+            .or_else(|| doc_only(&idx.schema_doc)),
+        HoverTarget::Decl(kind, name) => {
             if let Some(r) = resolved {
-                let latest = r.versions.last()?;
-                let sig = render_type_signature(&r.name_hint, &latest.fields, &latest.const_fields);
-                return Some(markdown_with_doc(&sig, &r.doc));
+                match kind {
+                    DeclKind::Type => {
+                        if let Some(t) = latest(&r.types.types, &name) {
+                            return Some(md_doc(&render_type_sig(&name, &t.fields, &t.const_fields), &t.doc));
+                        }
+                    }
+                    DeclKind::Enum => {
+                        return latest(&r.enums.enums, &name).map(|e| {
+                            md_doc(
+                                &render_block(&format!("enum {name}"), e.variants.iter().map(|v| format!("{} = {}", v.name, v.wire_value))),
+                                &e.doc,
+                            )
+                        });
+                    }
+                    DeclKind::Union => {
+                        return latest(&r.unions.unions, &name).map(|u| {
+                            md_doc(
+                                &render_block(
+                                    &format!("union {name}"),
+                                    u.variants.iter().map(|v| format!("{}: {}", v.name, render_type_ref(&v.payload))),
+                                ),
+                                &u.doc,
+                            )
+                        });
+                    }
+                    DeclKind::Bitset => {
+                        return latest(&r.bitsets.bitsets, &name).map(|b| {
+                            md_doc(
+                                &render_block(
+                                    &format!("bitset {name}"),
+                                    b.variants.iter().filter(|v| !v.name.starts_with("__deprecated_")).map(|v| v.name.clone()),
+                                ),
+                                &b.doc,
+                            )
+                        });
+                    }
+                }
             }
-            doc_only_markdown(&idx.schema_doc)
-        }
-        HoverTarget::Type(name) => {
-            if let Some(r) = resolved
-                && let Some(t) = latest_by_name(&r.types.types, &name)
+            if kind == DeclKind::Type
+                && let Some(fields) = idx.generic_field_asts.get(&name)
             {
-                let sig = render_type_signature(&name, &t.fields, &t.const_fields);
-                return Some(markdown_with_doc(&sig, &t.doc));
+                let ps = idx.generic_params.get(&name).map_or(&[][..], Vec::as_slice);
+                let hdr = if ps.is_empty() { format!("type {name}") } else { format!("type {name}<{}>", ps.join(", ")) };
+                let sig = render_block(
+                    &hdr,
+                    fields.iter().map(|(n, ty, lazy)| format!("{n}: {}{}", if *lazy { "lazy " } else { "" }, render_type_ast(ty))),
+                );
+                return Some(md_doc(&sig, idx.decl_docs.get(&name).map_or(&[], Vec::as_slice)));
             }
-            // un-instantiated generic template, no resolved TypeId, render straight from the AST
-            if let Some(fields) = idx.generic_field_asts.get(&name) {
-                let params = idx.generic_params.get(&name).cloned().unwrap_or_default();
-                let sig = render_generic_type_signature(&name, &params, fields);
-                let doc = idx.type_docs.get(&name).cloned().unwrap_or_default();
-                return Some(markdown_with_doc(&sig, &doc));
-            }
-            idx.type_docs.get(&name).and_then(|d| doc_only_markdown(d))
-        }
-        HoverTarget::Enum(name) => {
-            if let Some(r) = resolved {
-                if let Some(e) = latest_by_name(&r.enums.enums, &name) {
-                    let sig = render_enum_signature(&name, e);
-                    return Some(markdown_with_doc(&sig, &e.doc));
-                }
-                return None;
-            }
-            idx.enum_docs.get(&name).and_then(|d| doc_only_markdown(d))
-        }
-        HoverTarget::Union(name) => {
-            if let Some(r) = resolved {
-                if let Some(u) = latest_by_name(&r.unions.unions, &name) {
-                    let sig = render_union_signature(&name, u);
-                    return Some(markdown_with_doc(&sig, &u.doc));
-                }
-                return None;
-            }
-            idx.union_docs.get(&name).and_then(|d| doc_only_markdown(d))
-        }
-        HoverTarget::Bitset(name) => {
-            if let Some(r) = resolved {
-                if let Some(b) = latest_by_name(&r.bitsets.bitsets, &name) {
-                    let sig = render_bitset_signature(&name, b);
-                    return Some(markdown_with_doc(&sig, &b.doc));
-                }
-                return None;
-            }
-            idx.bitset_docs
-                .get(&name)
-                .and_then(|d| doc_only_markdown(d))
+            idx.decl_docs.get(&name).and_then(|d| doc_only(d))
         }
         HoverTarget::Field { owner, name } => {
             if let Some(r) = resolved {
-                let found: Option<(&[FieldIR], &[ResolvedConst])> = match &owner {
-                    Some(o) => latest_by_name(&r.types.types, o)
-                        .map(|t| (&t.fields[..], &t.const_fields[..])),
-                    None => r
-                        .versions
-                        .last()
-                        .map(|latest| (&latest.fields[..], &latest.const_fields[..])),
+                let pair = match &owner {
+                    Some(o) => latest(&r.types.types, o).map(|t| (&t.fields[..], &t.const_fields[..])),
+                    None => r.versions.last().map(|l| (&l.fields[..], &l.const_fields[..])),
                 };
-                if let Some((fields, consts)) = found {
+                if let Some((fields, consts)) = pair {
                     if let Some(f) = fields.iter().find(|f| f.name == name) {
-                        let ty = render_type_ref(&f.ty);
-                        let sig = format!("{name}: {}{ty}", render_modifiers(f));
-                        return Some(markdown_with_doc(&sig, &f.doc));
+                        return Some(md_doc(&format!("{name}: {}{}", render_modifiers(f), render_type_ref(&f.ty)), &f.doc));
                     }
                     if let Some(c) = consts.iter().find(|c| c.name == name) {
-                        let sig = format!(
-                            "const {name}: {} = {}",
-                            rust_type_to_schema(c.rust_type),
-                            render_default_value(&c.value)
-                        );
-                        return Some(markdown_with_doc(&sig, &c.doc));
+                        return Some(md_doc(
+                            &format!("const {name}: {} = {}", rust_type_to_schema(c.rust_type), render_default_value(&c.value)),
+                            &c.doc,
+                        ));
                     }
                 }
             }
-            // field of an un-instantiated generic template, same fallback as HoverTarget::Type
             if let Some(o) = &owner
-                && let Some(f) = idx
-                    .generic_field_asts
-                    .get(o)
-                    .and_then(|fields| fields.iter().find(|(n, ..)| n == &name))
+                && let Some((_, ty, lazy)) = idx.generic_field_asts.get(o).and_then(|fs| fs.iter().find(|(n, ..)| n == &name))
             {
-                let (_, ty, lazy) = f;
-                let rendered = render_type_ast(ty);
-                let sig = if *lazy {
-                    format!("{name}: lazy {rendered}")
-                } else {
-                    format!("{name}: {rendered}")
-                };
-                let doc = idx
-                    .field_docs
-                    .get(&(owner.clone(), name.clone()))
-                    .cloned()
-                    .unwrap_or_default();
-                return Some(markdown_with_doc(&sig, &doc));
+                let sig = format!("{name}: {}{}", if *lazy { "lazy " } else { "" }, render_type_ast(ty));
+                return Some(md_doc(&sig, idx.field_docs.get(&(owner.clone(), name.clone())).map_or(&[], Vec::as_slice)));
             }
-            idx.field_docs
-                .get(&(owner, name))
-                .and_then(|d| doc_only_markdown(d))
+            idx.field_docs.get(&(owner, name)).and_then(|d| doc_only(d))
         }
         HoverTarget::Variant { owner, name } => {
             if let Some(r) = resolved {
-                if let Some(e) = latest_by_name(&r.enums.enums, &owner)
-                    && let Some(v) = e.variants.iter().find(|v| v.name == name)
-                {
-                    let sig = format!("{owner}::{} = {}", v.name, v.wire_value);
-                    return Some(markdown_with_doc(&sig, &v.doc));
+                if let Some(v) = latest(&r.enums.enums, &owner).and_then(|e| e.variants.iter().find(|v| v.name == name)) {
+                    return Some(md_doc(&format!("{owner}::{} = {}", v.name, v.wire_value), &v.doc));
                 }
-                if let Some(u) = latest_by_name(&r.unions.unions, &owner)
-                    && let Some(v) = u.variants.iter().find(|v| v.name == name)
-                {
-                    let sig = format!("{owner}::{}({})", v.name, render_type_ref(&v.payload));
-                    return Some(markdown_with_doc(&sig, &v.doc));
+                if let Some(v) = latest(&r.unions.unions, &owner).and_then(|u| u.variants.iter().find(|v| v.name == name)) {
+                    return Some(md_doc(&format!("{owner}::{}({})", v.name, render_type_ref(&v.payload)), &v.doc));
                 }
-                if let Some(b) = latest_by_name(&r.bitsets.bitsets, &owner)
-                    && let Some(v) = b.variants.iter().find(|v| v.name == name)
-                {
-                    let sig = format!("{owner}::{}", v.name);
-                    return Some(markdown_with_doc(&sig, &v.doc));
-                }
-                return None;
+                return latest(&r.bitsets.bitsets, &owner)
+                    .and_then(|b| b.variants.iter().find(|v| v.name == name))
+                    .map(|v| md_doc(&format!("{owner}::{}", v.name), &v.doc));
             }
-            idx.variant_docs
-                .get(&(owner, name))
-                .and_then(|d| doc_only_markdown(d))
+            idx.variant_docs.get(&(owner, name)).and_then(|d| doc_only(d))
         }
     }
 }
 
-fn doc_only_markdown(doc: &[String]) -> Option<String> {
-    if doc.is_empty() {
-        None
-    } else {
-        Some(doc.join("\n"))
-    }
+fn doc_only(doc: &[String]) -> Option<String> {
+    (!doc.is_empty()).then(|| doc.join("\n"))
 }
-
-fn markdown_with_doc(sig: &str, doc: &[String]) -> String {
-    if doc.is_empty() {
-        format!("```pojoc\n{sig}\n```")
-    } else {
-        format!("```pojoc\n{sig}\n```\n\n---\n\n{}", doc.join("\n"))
-    }
+fn md_doc(sig: &str, doc: &[String]) -> String {
+    if doc.is_empty() { format!("```pojoc\n{sig}\n```") } else { format!("```pojoc\n{sig}\n```\n\n---\n\n{}", doc.join("\n")) }
 }
-
-/// same idea as `render_type_ref` but for unresolved `TypeAst`, used for generic
-/// templates which have no `ResolvedTypeRef` of their own
+fn render_block(header: &str, items: impl IntoIterator<Item = String>) -> String {
+    let mut lines = vec![format!("{header} {{")];
+    lines.extend(items.into_iter().map(|s| format!("    {s},")));
+    lines.push("}".into());
+    lines.join("\n")
+}
+fn render_type_sig(name: &str, fields: &[FieldIR], consts: &[ResolvedConst]) -> String {
+    render_block(
+        &format!("type {name}"),
+        consts
+            .iter()
+            .map(|c| format!("const {}: {} = {}", c.name, rust_type_to_schema(c.rust_type), render_default_value(&c.value)))
+            .chain(fields.iter().map(|f| format!("{}: {}{}", f.name, render_modifiers(f), render_type_ref(&f.ty)))),
+    )
+}
 fn render_type_ast(ty: &TypeAst) -> String {
+    let join = |ts: &[TypeAst]| ts.iter().map(render_type_ast).collect::<Vec<_>>().join(", ");
     match ty {
         TypeAst::Named(n) => n.clone(),
-        TypeAst::Generic(name, args, alias) => match alias {
-            Some(a) => a.clone(),
-            None => format!(
-                "{name}<{}>",
-                args.iter()
-                    .map(render_type_ast)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        },
-        TypeAst::Optional(inner) => format!("{}?", render_type_ast(inner)),
-        TypeAst::Array(inner) => format!("[{}]", render_type_ast(inner)),
-        TypeAst::FixedArray(inner, n) => format!("[{}]({n})", render_type_ast(inner)),
-        TypeAst::DeltaArray(inner) => format!("[{}](delta)", render_type_ast(inner)),
-        TypeAst::FixedDeltaArray(inner, n) => format!("[{}](delta, {n})", render_type_ast(inner)),
+        TypeAst::Generic(n, args, alias) => alias.clone().unwrap_or_else(|| format!("{n}<{}>", join(args))),
+        TypeAst::Optional(t) => format!("{}?", render_type_ast(t)),
+        TypeAst::Array(t) => format!("[{}]", render_type_ast(t)),
+        TypeAst::FixedArray(t, n) => format!("[{}]({n})", render_type_ast(t)),
+        TypeAst::DeltaArray(t) => format!("[{}](delta)", render_type_ast(t)),
+        TypeAst::FixedDeltaArray(t, n) => format!("[{}](delta, {n})", render_type_ast(t)),
         TypeAst::FixedString(n) => format!("string({n})"),
         TypeAst::Map(k, v) => format!("map<{}, {}>", render_type_ast(k), render_type_ast(v)),
         TypeAst::FixedMap(k, v, n) => {
             format!("map<{}, {}>({n})", render_type_ast(k), render_type_ast(v))
         }
-        TypeAst::Tuple(elems) => format!(
-            "({})",
-            elems
-                .iter()
-                .map(render_type_ast)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        TypeAst::Tuple(ts) => format!("({})", join(ts)),
         TypeAst::VFloat { min, max, step } => {
             format!("vfloat(min: {min}, max: {max}, step: {step})")
         }
         TypeAst::Imported { alias, version } => format!("{alias}@{version}"),
         TypeAst::Constrained { inner, min, max } => {
-            let bounds = match (min, max) {
-                (Some(mn), Some(mx)) => format!("min: {mn}, max: {mx}"),
-                (Some(mn), None) => format!("min: {mn}"),
-                (None, Some(mx)) => format!("max: {mx}"),
-                (None, None) => String::new(),
+            let b = match (min, max) {
+                (Some(a), Some(b)) => format!("min: {a}, max: {b}"),
+                (Some(a), None) => format!("min: {a}"),
+                (None, Some(b)) => format!("max: {b}"),
+                _ => String::new(),
             };
-            format!("{}({bounds})", render_type_ast(inner))
+            format!("{}({b})", render_type_ast(inner))
         }
-        TypeAst::Interned(inner) => format!("intern {}", render_type_ast(inner)),
-        TypeAst::Wildcard => "_".to_string(),
+        TypeAst::Interned(t) => format!("intern {}", render_type_ast(t)),
+        TypeAst::Wildcard => "_".into(),
     }
 }
 
-fn render_generic_type_signature(
-    name: &str,
-    params: &[String],
-    fields: &[(String, TypeAst, bool)],
-) -> String {
-    let header = if params.is_empty() {
-        format!("type {name} {{")
-    } else {
-        format!("type {name}<{}> {{", params.join(", "))
-    };
-    let mut lines = vec![header];
-    for (fname, ty, lazy) in fields {
-        let rendered = render_type_ast(ty);
-        if *lazy {
-            lines.push(format!("    {fname}: lazy {rendered},"));
-        } else {
-            lines.push(format!("    {fname}: {rendered},"));
-        }
-    }
-    lines.push("}".to_string());
-    lines.join("\n")
-}
-
-fn render_type_signature(name: &str, fields: &[FieldIR], consts: &[ResolvedConst]) -> String {
-    let mut lines = vec![format!("type {name} {{")];
-    for c in consts {
-        lines.push(format!(
-            "    const {}: {} = {},",
-            c.name,
-            rust_type_to_schema(c.rust_type),
-            render_default_value(&c.value)
-        ));
-    }
-    for f in fields {
-        let ty = render_type_ref(&f.ty);
-        lines.push(format!("    {}: {}{ty},", f.name, render_modifiers(f)));
-    }
-    lines.push("}".to_string());
-    lines.join("\n")
-}
-
-fn render_enum_signature(name: &str, e: &ResolvedEnum) -> String {
-    let mut lines = vec![format!("enum {name} {{")];
-    for v in &e.variants {
-        lines.push(format!("    {} = {},", v.name, v.wire_value));
-    }
-    lines.push("}".to_string());
-    lines.join("\n")
-}
-
-fn render_union_signature(name: &str, u: &ResolvedUnion) -> String {
-    let mut lines = vec![format!("union {name} {{")];
-    for v in &u.variants {
-        lines.push(format!("    {}: {},", v.name, render_type_ref(&v.payload)));
-    }
-    lines.push("}".to_string());
-    lines.join("\n")
-}
-
-fn render_bitset_signature(name: &str, b: &ResolvedBitset) -> String {
-    let mut lines = vec![format!("bitset {name} {{")];
-    for v in &b.variants {
-        if v.name.starts_with("__deprecated_") {
-            continue;
-        }
-        lines.push(format!("    {},", v.name));
-    }
-    lines.push("}".to_string());
-    lines.join("\n")
-}
-
+#[rustfmt::skip]
 #[cfg(test)]
 mod tests {
     use super::*;
-    use pojoc_build::schema::ir::analyzer::SchemaAnalyzer;
-    use pojoc_build::schema::{Lexer, Parser};
+    use pojoc_compiler::schema::ir::analyzer::SchemaAnalyzer;
+    use pojoc_compiler::schema::{Lexer, Parser};
 
     /// `text_with_cursor` must contain exactly one `|` marking the hover
     /// position, and must form a complete, analyzable schema once stripped.
@@ -834,5 +638,19 @@ schema Test {
         .expect("expected hover on a field added via extends diff");
         assert!(md.contains("label: string"), "{md}");
         assert!(md.contains("A human-readable tag."), "{md}");
+    }
+
+    #[test]
+    fn word_at_handles_unicode_identifiers_without_panic() {
+        let line = "  café_naïve: string";
+        assert_eq!(
+            word_at(line, 4).map(|(w, _, _)| w).as_deref(),
+            Some("café_naïve")
+        );
+        // Mid-UTF-8-codepoint byte offset must floor cleanly without panicking.
+        assert_eq!(
+            word_at(line, 6).map(|(w, _, _)| w).as_deref(),
+            Some("café_naïve")
+        );
     }
 }

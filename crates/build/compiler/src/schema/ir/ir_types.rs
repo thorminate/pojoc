@@ -1,8 +1,8 @@
 use super::lineage::SchemaLineage;
 use crate::core::types::*;
-use crate::schema::ast::DefaultValueAst;
 use crate::schema::error::SchemaWarning;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -13,67 +13,37 @@ pub struct TypeRegistry {
     pub types: HashMap<TypeId, ResolvedType>,
 }
 
-/// highest-versioned entry per type name. `type Foo extends Foo@N` mints a new
-/// TypeId per version rather than mutating the old one, so "the current shape of
-/// Foo" is always a max-by-version lookup.
 pub fn latest_by_name<V>(items: &HashMap<TypeId, V>) -> HashMap<String, (i128, &V)> {
     let mut latest: HashMap<String, (i128, &V)> = HashMap::new();
     for (id, value) in items {
-        let entry = latest.entry(id.name.clone()).or_insert((id.version, value));
-        if id.version > entry.0 {
-            *entry = (id.version, value);
+        let e = latest.entry(id.name.clone()).or_insert((id.version, value));
+        if id.version > e.0 {
+            *e = (id.version, value);
         }
     }
     latest
 }
 
-/// widest discriminant value a union of this byte width can carry
+pub(crate) fn latest_at<'a, V>(items: &'a HashMap<TypeId, V>, name: &str, max_version: i128) -> Option<(&'a TypeId, &'a V)> {
+    items.iter().filter(|(id, _)| id.name == name && id.version <= max_version).max_by_key(|(id, _)| id.version)
+}
+
 pub fn width_max_value(width: u8) -> u64 {
     (1u128 << (width as u32 * 8)) as u64 - 1
 }
 
-/// whether a value of this type reaches the message's shared intern table,
-/// following named struct and union types into their members.
-///
-/// Deliberately the *write-broadened* criterion: the Union arm walks the union's
-/// latest variant set (filtered by the pinned version's discriminant width), not
-/// just the pinned version's own variants. `write_foo_vN`'s match is exhaustive
-/// over the one Rust enum shape, so an old-pinned encoder can be handed a
-/// variant only a later version declared. Anything deciding "does the table need
-/// to exist here" must agree with that possibility.
-///
-/// Shared by the analyzer (rejecting `lazy` + interned, which would defer to a
-/// decode helper that has nowhere to receive the table) and codegen (threading
-/// `__table`, and picking a seek's intern strategy). One implementation so the
-/// two cannot drift.
 pub fn type_reaches_intern_table(
     types: &TypeRegistry,
     unions: &UnionRegistry,
     ty: &ResolvedTypeRef,
-    visited: &mut std::collections::HashSet<TypeId>,
+    visited: &mut HashSet<TypeId>,
 ) -> bool {
-    let recurse = |t: &ResolvedTypeRef, v: &mut std::collections::HashSet<TypeId>| {
-        type_reaches_intern_table(types, unions, t, v)
-    };
-
-    // the wrapper/container arms are just the generic descent; only the two
-    // registry-crossing leaves need their own reasoning
     let here = match ty {
         ResolvedTypeRef::Interned(_) => true,
-
-        // TypeId carries the version, so recurse into that exact historical
-        // shape, not the latest one
         ResolvedTypeRef::Scalar(id) if !is_primitive(&id.name) => {
-            if !visited.insert(id.clone()) {
-                return false;
-            }
-            types
-                .types
-                .get(id)
-                .is_some_and(|r| r.fields.iter().any(|f| recurse(&f.ty, visited)))
+            visited.insert(id.clone())
+                && types.types.get(id).is_some_and(|r| r.fields.iter().any(|f| type_reaches_intern_table(types, unions, &f.ty, visited)))
         }
-
-        // see the write-broadened note above: NOT the same reasoning as Scalar
         ResolvedTypeRef::Union(id) => {
             if !visited.insert(id.clone()) {
                 return false;
@@ -81,44 +51,19 @@ pub fn type_reaches_intern_table(
             let Some(pinned) = unions.unions.get(id) else {
                 return false;
             };
-            let latest = latest_by_name(&unions.unions);
-            let Some((_, latest)) = latest.get(&id.name) else {
+            let Some((_, latest)) = unions.unions.iter().filter(|(k, _)| k.name == id.name).max_by_key(|(k, _)| k.version) else {
                 return false;
             };
-            let max_value = width_max_value(pinned.discriminant_width());
+            let max_val = width_max_value(pinned.discriminant_width());
             latest
                 .variants
                 .iter()
-                .filter(|v| v.discriminant <= max_value)
-                .any(|v| recurse(&v.payload, visited))
+                .filter(|v| v.discriminant <= max_val)
+                .any(|v| type_reaches_intern_table(types, unions, &v.payload, visited))
         }
-
-        // an imported root writes its own intern table inline into its own
-        // nested body, so it never reaches the enclosing message's table
         _ => false,
     };
-
-    here || ty.children().any(|c| recurse(c, visited))
-}
-
-impl TypeRegistry {
-    pub fn latest_before(&self, name: &str, before_version: i128) -> Option<&ResolvedType> {
-        self.types
-            .iter()
-            .filter(|(id, _)| id.name == name && id.version < before_version)
-            .max_by_key(|(id, _)| id.version)
-            .map(|(_, ty)| ty)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum TypeIR {
-    U32,
-    I32,
-    F32,
-    String,
-    Array(Box<TypeIR>),
-    Struct(TypeId),
+    here || ty.children().any(|c| type_reaches_intern_table(types, unions, c, visited))
 }
 
 #[derive(Debug, Clone)]
@@ -129,17 +74,24 @@ pub struct FieldIR {
     pub ty: ResolvedTypeRef,
     pub default: Option<DefaultValue>,
     pub lazy: bool,
-    /// enables a root accessor or a hop in a nested pluck path
     pub seekable: bool,
-    /// doc lines carried through unchanged across renames/retypes, like default
     pub doc: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
-pub struct VersionContext {
-    pub version: i128,
-    pub fields: Vec<FieldIR>,
-    pub const_fields: Vec<ResolvedConst>,
+impl FieldIR {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        id: FieldId,
+        wire_name: String,
+        name: String,
+        ty: ResolvedTypeRef,
+        default: Option<DefaultValue>,
+        lazy: bool,
+        seekable: bool,
+        doc: Vec<String>,
+    ) -> Self {
+        Self { id, wire_name, name, ty, default, lazy, seekable, doc }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -156,23 +108,9 @@ pub struct ResolvedEnum {
 }
 
 impl ResolvedEnum {
-    pub fn wire_value(&self, variant_name: &str) -> Option<u32> {
-        self.variants
-            .iter()
-            .find(|v| v.name == variant_name)
-            .map(|v| v.wire_value)
+    pub fn wire_value(&self, name: &str) -> Option<u32> {
+        self.variants.iter().find(|v| v.name == name).map(|v| v.wire_value)
     }
-
-    pub fn next_wire_value(&self) -> u32 {
-        self.variants
-            .iter()
-            .map(|v| v.wire_value)
-            .max()
-            .map_or(0, |m| m + 1)
-    }
-
-    /// smallest unsigned width (1/2/4 bytes) that can hold every wire value
-    /// this enum declares, including the compiler-injected `Unknown = 0`.
     pub fn byte_width(&self) -> u8 {
         discriminant_byte_width(self.variants.len())
     }
@@ -181,19 +119,6 @@ impl ResolvedEnum {
 #[derive(Debug, Default)]
 pub struct EnumRegistry {
     pub enums: HashMap<TypeId, ResolvedEnum>,
-}
-
-impl EnumRegistry {
-    pub fn latest_before(
-        &self,
-        name: &str,
-        before_version: i128,
-    ) -> Option<(&TypeId, &ResolvedEnum)> {
-        self.enums
-            .iter()
-            .filter(|(id, _)| id.name == name && id.version < before_version)
-            .max_by_key(|(id, _)| id.version)
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -211,13 +136,6 @@ pub struct ResolvedBitset {
 impl ResolvedBitset {
     pub fn byte_width(&self) -> usize {
         self.variants.len().div_ceil(8)
-    }
-    pub fn backing_type(&self) -> &'static str {
-        match self.byte_width() {
-            1 => "u8",
-            2 => "u16",
-            _ => "u32",
-        }
     }
 }
 
@@ -241,41 +159,24 @@ pub struct ResolvedUnion {
 }
 
 impl ResolvedUnion {
-    /// smallest unsigned width (1/2/4 bytes) that fits every variant this
-    /// specific resolved version declares, frozen per version rather than
-    /// recomputed from the union's latest shape. See docs/schema.md's `union` section.
     pub fn discriminant_width(&self) -> u8 {
         discriminant_byte_width(self.variants.len())
     }
 }
 
-/// smallest unsigned width (1/2/4 bytes) that can represent `count` distinct
-/// contiguous 0-based discriminant values — shared by `ResolvedEnum::byte_width`
-/// and `ResolvedUnion::discriminant_width`.
 fn discriminant_byte_width(count: usize) -> u8 {
-    match count {
-        n if n <= 256 => 1,
-        n if n <= 65536 => 2,
-        _ => 4,
+    if count <= 256 {
+        1
+    } else if count <= 65536 {
+        2
+    } else {
+        4
     }
 }
 
 #[derive(Debug, Default)]
 pub struct UnionRegistry {
     pub unions: HashMap<TypeId, ResolvedUnion>,
-}
-
-impl UnionRegistry {
-    pub fn latest_before(
-        &self,
-        name: &str,
-        before_version: i128,
-    ) -> Option<(&TypeId, &ResolvedUnion)> {
-        self.unions
-            .iter()
-            .filter(|(id, _)| id.name == name && id.version < before_version)
-            .max_by_key(|(id, _)| id.version)
-    }
 }
 
 #[derive(Debug)]
@@ -318,45 +219,30 @@ pub struct ResolvedSchema {
     pub bitsets: BitsetRegistry,
     pub lineage: SchemaLineage,
     pub imports: HashMap<String, Arc<ResolvedSchema>>,
-    /// doc comments above the `schema` header, emitted on the generated root struct
     pub doc: Vec<String>,
-    /// non-fatal diagnostics for the caller (CLI, build script, LSP) to surface
     pub warnings: Vec<SchemaWarning>,
-    /// the file this schema was loaded from, when it came through the import
-    /// orchestrator. Needed so an imported schema's warnings still render
-    /// against their own source rather than the root's.
-    pub source_path: Option<std::path::PathBuf>,
+    pub source_path: Option<PathBuf>,
 }
 
 impl ResolvedSchema {
-    /// this schema's warnings plus every imported schema's, each paired with the
-    /// file it should be rendered against. Imports form a DAG (diamonds share an
-    /// Arc), so each file is visited once.
-    pub fn warnings_recursive<'a>(
-        &'a self,
-        root: &'a std::path::Path,
-    ) -> Vec<(&'a SchemaWarning, &'a std::path::Path)> {
+    pub fn warnings_recursive<'a>(&'a self, root: &'a Path) -> Vec<(&'a SchemaWarning, &'a Path)> {
+        fn visit<'a>(
+            s: &'a ResolvedSchema,
+            path: &'a Path,
+            seen: &mut HashSet<*const ResolvedSchema>,
+            out: &mut Vec<(&'a SchemaWarning, &'a Path)>,
+        ) {
+            if !seen.insert(s) {
+                return;
+            }
+            out.extend(s.warnings.iter().map(|w| (w, path)));
+            for imp in s.imports.values() {
+                visit(imp, imp.source_path.as_deref().unwrap_or(path), seen, out);
+            }
+        }
         let mut out = Vec::new();
-        let mut seen: std::collections::HashSet<*const ResolvedSchema> =
-            std::collections::HashSet::new();
-        self.collect_warnings(root, &mut seen, &mut out);
+        visit(self, root, &mut HashSet::new(), &mut out);
         out
-    }
-
-    fn collect_warnings<'a>(
-        &'a self,
-        path: &'a std::path::Path,
-        seen: &mut std::collections::HashSet<*const ResolvedSchema>,
-        out: &mut Vec<(&'a SchemaWarning, &'a std::path::Path)>,
-    ) {
-        if !seen.insert(self as *const ResolvedSchema) {
-            return;
-        }
-        out.extend(self.warnings.iter().map(|w| (w, path)));
-        for imported in self.imports.values() {
-            let own = imported.source_path.as_deref().unwrap_or(path);
-            imported.collect_warnings(own, seen, out);
-        }
     }
 }
 
@@ -372,48 +258,37 @@ pub enum DefaultValue {
     Struct,
     FixedBytes(Vec<u8>),
     Tuple(Vec<DefaultValue>),
-    EnumVariant {
-        ty_name: String,
-        variant: String,
-    },
-    BitsetLiteral {
-        ty_name: String,
-        kvs: Vec<(String, bool)>,
-    },
+    EnumVariant { ty_name: String, variant: String },
+    BitsetLiteral { ty_name: String, kvs: Vec<(String, bool)> },
     Repeat(Box<DefaultValue>),
 }
 
-impl From<&DefaultValueAst> for DefaultValue {
-    fn from(ast: &DefaultValueAst) -> Self {
-        match ast {
-            DefaultValueAst::Bool(b) => DefaultValue::Bool(*b),
-            DefaultValueAst::Int(i) => DefaultValue::Int(*i),
-            DefaultValueAst::Float(f) => DefaultValue::Float(*f),
-            DefaultValueAst::Str(s) => DefaultValue::Str(s.clone()),
-            DefaultValueAst::Array(els) => {
-                DefaultValue::Array(els.iter().map(DefaultValue::from).collect())
-            }
-            DefaultValueAst::Map(pairs) => DefaultValue::Map(
-                pairs
-                    .iter()
-                    .map(|(k, v)| (DefaultValue::from(k), DefaultValue::from(v)))
-                    .collect(),
-            ),
-            DefaultValueAst::FixedBytes(b) => DefaultValue::FixedBytes(b.clone()),
-            DefaultValueAst::Tuple(elements) => {
-                DefaultValue::Tuple(elements.iter().map(DefaultValue::from).collect())
-            }
-            DefaultValueAst::EnumVariant { ty, variant } => DefaultValue::EnumVariant {
-                ty_name: ty.clone(),
-                variant: variant.clone(),
-            },
-            DefaultValueAst::BitsetLiteral { ty, kvs } => DefaultValue::BitsetLiteral {
-                ty_name: ty.clone(),
-                kvs: kvs.clone(),
-            },
-            DefaultValueAst::Repeat(inner) => {
-                DefaultValue::Repeat(Box::new(DefaultValue::from(inner.as_ref())))
-            }
-        }
+pub type VersionContext = ResolvedVersion;
+
+#[derive(Debug, Clone)]
+pub enum TypeIR {
+    U32,
+    I32,
+    F32,
+    String,
+    Array(Box<TypeIR>),
+    Struct(TypeId),
+}
+
+impl TypeRegistry {
+    pub fn latest_before(&self, name: &str, before_version: i128) -> Option<&ResolvedType> {
+        latest_at(&self.types, name, before_version.checked_sub(1)?).map(|(_, ty)| ty)
+    }
+}
+
+impl EnumRegistry {
+    pub fn latest_before(&self, name: &str, before_version: i128) -> Option<(&TypeId, &ResolvedEnum)> {
+        latest_at(&self.enums, name, before_version.checked_sub(1)?)
+    }
+}
+
+impl UnionRegistry {
+    pub fn latest_before(&self, name: &str, before_version: i128) -> Option<(&TypeId, &ResolvedUnion)> {
+        latest_at(&self.unions, name, before_version.checked_sub(1)?)
     }
 }

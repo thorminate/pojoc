@@ -1574,7 +1574,7 @@ dependencies = [
 
 [[package]]
 name = "pojoc"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "ahash",
  "bytemuck",
@@ -1587,7 +1587,7 @@ dependencies = [
 
 [[package]]
 name = "pojoc-build"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "pojoc-build-macros",
  "pojoc-compiler",
@@ -1596,7 +1596,7 @@ dependencies = [
 
 [[package]]
 name = "pojoc-build-macros"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "pojoc-compiler",
  "proc-macro2",
@@ -1606,10 +1606,11 @@ dependencies = [
 
 [[package]]
 name = "pojoc-cli"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "clap",
  "glob",
+ "heck",
  "pojoc-build",
  "regex",
  "serde_json",
@@ -1618,28 +1619,27 @@ dependencies = [
 
 [[package]]
 name = "pojoc-compiler"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "compact_str",
  "heck",
- "serde_json",
  "thiserror",
 ]
 
 [[package]]
 name = "pojoc-lsp"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "lsp-server",
  "lsp-types",
- "pojoc-build",
+ "pojoc-compiler",
  "serde_json",
  "url",
 ]
 
 [[package]]
 name = "pojoc-prpc"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1652,7 +1652,7 @@ dependencies = [
 
 [[package]]
 name = "pojoc-tests"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "bebop",
  "bebop-tools",

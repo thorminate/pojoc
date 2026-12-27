@@ -1,2311 +1,883 @@
-use super::tail;
-use super::writer::CodeWriter;
-use crate::codegen::{emit_constraint_guard, emit_union_variant_constraint_guard};
+use super::{Gen, bulk_tail_elem, ln, lt_tag, optional_count, sorted_by_id, sorted_latest, tail_empty_size, version_uses_intern};
 use crate::core::types::*;
 use crate::schema::ir::ir_types::*;
 use crate::schema::ir::layout::{Tail, is_string, tail_value_type};
 use crate::schema::ir::lineage::*;
 use heck::ToSnakeCase;
+use std::collections::HashMap;
 
-pub fn emit_encode_helpers(schema: &ResolvedSchema, w: &mut CodeWriter) {
-    emit_bitset_writers(schema, w);
-    emit_type_writers(schema, w);
-    emit_union_writers(schema, w);
-}
-
-pub fn emit_encode_vn_functions(
-    schema: &ResolvedSchema,
-    infected: &std::collections::HashSet<String>,
-    imported: bool,
-    w: &mut CodeWriter,
-) {
-    let lt = if infected.contains(schema.name_hint.as_str()) {
-        "<'buf>"
-    } else {
-        ""
-    };
-    for vl in &schema.lineage.versions {
-        emit_encode_vn_fn(schema, vl, lt, "", vl.tail, w);
-        if imported {
-            emit_encode_vn_fn(schema, vl, lt, "inline_", None, w);
-        }
-        w.blank();
-    }
-}
-
-pub fn emit_size_hint_helpers(schema: &ResolvedSchema, w: &mut CodeWriter) {
-    emit_type_size_hints(schema, w);
-    emit_union_size_hints(schema, w);
-}
-
-pub fn emit_size_hint_vn_functions(
-    schema: &ResolvedSchema,
-    infected: &std::collections::HashSet<String>,
-    w: &mut CodeWriter,
-) {
-    let lt = if infected.contains(schema.name_hint.as_str()) {
-        "<'buf>"
-    } else {
-        ""
-    };
-    for vl in &schema.lineage.versions {
-        emit_size_hint_vn_fn(schema, vl, lt, w);
-        w.blank();
-    }
-}
-
-pub(super) fn deref_if_copy(ty: &ResolvedTypeRef, var: &str) -> String {
+fn deref_if_copy(ty: &ResolvedTypeRef, var: &str) -> String {
     match ty {
-        ResolvedTypeRef::Scalar(id)
-            if is_primitive(&id.name) && normalize_type(&id.name) != "string" =>
-        {
-            format!("*{var}")
-        }
+        ResolvedTypeRef::Scalar(id) if is_primitive(&id.name) && normalize_type(&id.name) != "string" => format!("*{var}"),
         ResolvedTypeRef::VFloat { .. } => format!("*{var}"),
-        // transparent on the wire — look through to the underlying scalar
         ResolvedTypeRef::Constrained { inner, .. } => deref_if_copy(inner, var),
-        _ => var.to_string(),
+        _ => var.into(),
     }
 }
+fn ref_arg(acc: &str, is_ref: bool) -> String {
+    if is_ref { acc.into() } else { format!("&{acc}") }
+}
+fn unwrap_boxed(inner: &ResolvedTypeRef, acc: &str, is_ref: bool) -> (String, bool) {
+    let r = ref_arg(acc, is_ref);
+    let d = deref_if_copy(inner, &r);
+    let still = d == r;
+    (d, still)
+}
+fn intern_write_param(lt: &str, interning: bool) -> &'static str {
+    if !interning {
+        ""
+    } else if lt.is_empty() {
+        ", __interner: &mut InternBuilder<'_>"
+    } else {
+        ", __interner: &mut InternBuilder<'buf>"
+    }
+}
+fn fmt_scaled_len(acc: &str, w: usize) -> String {
+    if w == 1 { format!("{acc}.len()") } else { format!("{acc}.len() * {w}") }
+}
 
-// one writer per resolved union version, frozen at that version's own
-// discriminant width forever — see ResolvedUnion::discriminant_width.
-fn emit_union_writers(schema: &ResolvedSchema, w: &mut CodeWriter) {
-    let latest_by_name = latest_by_name(&schema.unions.unions);
+#[derive(Clone, Copy)]
+struct MappedField<'a> {
+    source_ty: &'a ResolvedTypeRef,
+    target: Option<&'a FieldIR>,
+}
 
-    let mut entries: Vec<(&TypeId, &ResolvedUnion)> = schema.unions.unions.iter().collect();
-    entries
-        .sort_by(|(a, _), (b, _)| (a.name.as_str(), a.version).cmp(&(b.name.as_str(), b.version)));
+impl<'a> Gen<'a> {
+    fn version_fields(&self, vl: &'a VersionLineage) -> Vec<MappedField<'a>> {
+        vl.fields
+            .iter()
+            .map(|fl| MappedField { source_ty: &fl.source_ty, target: fl.target_name().map(|n| self.latest_field(n)) })
+            .collect()
+    }
 
-    for (id, resolved) in entries {
-        let name = &id.name;
-        let (_, latest) = latest_by_name[name];
-        let width = resolved.discriminant_width();
-        let max_value = width_max_value(width);
-        let (rust_int, _, write_prim) = width_prim_names(width);
-        // only emit the overflow guard when this version's width is actually
-        // narrower than Unknown's (latest) width — otherwise it's dead code.
-        let overflow_possible = width < latest.discriminant_width();
-        let lt = if is_infected(name) { "<'buf>" } else { "" };
-        let interning = is_union_write_intern_infected(id);
-        let extra_param = if interning {
-            if lt.is_empty() {
-                ", __interner: &mut InternBuilder<'_>"
-            } else {
-                ", __interner: &mut InternBuilder<'buf>"
+    pub(super) fn emit_encode_helpers(&mut self) {
+        self.emit_bitset_writers();
+        self.emit_type_writers();
+        self.emit_union_writers();
+    }
+
+    pub(super) fn emit_encode_vn_functions(&mut self, imported: bool) {
+        let lt = lt_tag(self.ctx.borrows_input(&self.schema.name_hint));
+        for vl in &self.schema.lineage.versions {
+            self.emit_encode_vn_fn(vl, lt, "", vl.tail);
+            if imported {
+                self.emit_encode_vn_fn(vl, lt, "inline_", None);
             }
-        } else {
-            ""
-        };
-        let fn_name = format!("write_{}_v{}", name.to_snake_case(), id.version);
-        w.line("#[allow(dead_code)]");
-        w.line(&format!(
-            "fn {fn_name}{lt}(__buf: &mut Vec<u8>, __value: &{name}{lt}{extra_param}) -> PojocResult<()> {{"
-        ));
-        w.indent();
-        w.line("match __value {");
-        w.indent();
-        for variant in &latest.variants {
-            if variant.discriminant > max_value {
-                w.line(&format!(
-                    "{name}::{}(_) => return Err(Error::DiscriminantOverflow),",
-                    variant.name
-                ));
+            self.blank();
+        }
+    }
+
+    pub(super) fn emit_size_hint_helpers(&mut self) {
+        self.emit_type_size_hints();
+        self.emit_union_size_hints();
+    }
+
+    pub(super) fn emit_size_hint_vn_functions(&mut self) {
+        let lt = lt_tag(self.ctx.borrows_input(&self.schema.name_hint));
+        for vl in &self.schema.lineage.versions {
+            self.emit_size_hint_vn_fn(vl, lt);
+            self.blank();
+        }
+    }
+
+    fn emit_tail_write(&mut self, ty: &ResolvedTypeRef, tail: Tail, value: &str) {
+        match tail {
+            Tail::String => ln!(self, "__buf.extend_from_slice({value}.as_bytes());"),
+            Tail::Strings(n) => {
+                if n.is_none() {
+                    ln!(self, "write_array_len(__buf, {value}.len());");
+                }
+                ln!(self, "write_tail_strings(__buf, &{value}[..]);");
+            }
+            Tail::FixedItems(_) if bulk_tail_elem(ty).is_some() => ln!(self, "write_tail_pod_array(__buf, {value}.as_slice());"),
+            Tail::FixedItems(_) => {
+                let ResolvedTypeRef::Array(item) = tail_value_type(ty) else { unreachable!() };
+                self.sc(format_args!("for __item in {value}.iter() {{"), |g| {
+                    g.emit_write_expr(item, &deref_if_copy(item, "__item"), false, true)
+                });
+            }
+        }
+    }
+
+    fn emit_tail_empty(&mut self, tail: Tail) {
+        match tail_empty_size(tail) {
+            0 => {}
+            1 => self.line("__buf.push(0);"),
+            b => ln!(self, "__buf.resize(__buf.len() + {b}, 0);"),
+        }
+    }
+
+    fn emit_enum_write(&mut self, id: &TypeId, width: u8, acc: &str, vn: bool) {
+        let (ri, _, wp) = width_prim_names(width);
+        if vn && self.schema.enums.enums.keys().filter(|k| k.name == id.name).map(|k| k.version).max() != Some(id.version) {
+            let max = self.schema.enums.enums.get(id).and_then(|e| e.variants.iter().map(|v| v.wire_value).max()).unwrap_or(0);
+            ln!(self, "{{ let __disc = {acc} as u32; {wp}(__buf, if __disc <= {max} {{ __disc as {ri} }} else {{ 0{ri} }}); }}");
+            return;
+        }
+        ln!(self, "{wp}(__buf, {acc} as {ri});");
+    }
+
+    fn emit_union_writers(&mut self) {
+        let latest_map = latest_by_name(&self.schema.unions.unions);
+        for (id, r) in sorted_by_id(&self.schema.unions.unions) {
+            let (name, (_, latest)) = (&id.name, latest_map[&id.name]);
+            let (width, (ri, _, wp)) = (r.discriminant_width(), width_prim_names(r.discriminant_width()));
+            let (max_val, lt) = (width_max_value(width), lt_tag(self.ctx.borrows_input(name)));
+            let ex = intern_write_param(lt, self.ctx.union_write_uses_intern(id));
+            self.sc(format_args!("#[allow(dead_code)]\nfn write_{}{lt}(__buf: &mut Vec<u8>, __value: &{name}{lt}{ex}) -> PojocResult<()> {{\n    match __value {{", record_codec_name(id)), |g| {
+                g.indent();
+                for v in &latest.variants {
+                    if v.discriminant > max_val { ln!(g, "{name}::{}(_) => return Err(Error::DiscriminantOverflow),", v.name); continue; }
+                    g.sc(format_args!("{name}::{}(__payload) => {{", v.name), |g| {
+                        g.emit_union_constraint_guard(&v.payload, "__payload", &v.name);
+                        ln!(g, "{wp}(__buf, {}{ri});", v.discriminant);
+                        if is_string(tail_value_type(&v.payload)) {
+                            g.line("write_varint32(__buf, u32::try_from(__payload.len()).map_err(|_| Error::InvalidLength)?);\n__buf.extend_from_slice(__payload.as_bytes());");
+                        } else {
+                            g.line("let mut __tmp = Vec::new();");
+                            match &v.payload {
+                                ResolvedTypeRef::Scalar(pid) if !is_primitive(&pid.name) => {
+                                    let q = if g.ctx.fallible_encode(&pid.name) { "?" } else { "" };
+                                    let ex = if g.ctx.record_uses_intern(pid) { ", __interner" } else { "" };
+                                    let suf = if g.schema.types.types.get(pid).is_some_and(|r| r.bounded.is_some()) { "_bounded" } else { "" };
+                                    ln!(g, "write_{}{suf}(&mut __tmp, __payload{ex}){q};", record_codec_name(pid));
+                                }
+                                p => g.sc("{ let __buf = &mut __tmp;", |g| g.emit_write_expr(p, &deref_if_copy(p, "__payload"), false, true)),
+                            }
+                            g.line("write_varint32(__buf, u32::try_from(__tmp.len()).map_err(|_| Error::InvalidLength)?);\n__buf.extend_from_slice(&__tmp);");
+                        }
+                    });
+                }
+                let unk_disc = if width < latest.discriminant_width() {
+                    format!("if *discriminant > {max_val} {{ return Err(Error::DiscriminantOverflow); }} {wp}(__buf, *discriminant as {ri});")
+                } else { format!("{wp}(__buf, *discriminant);") };
+                ln!(g, "{name}::Unknown {{ discriminant, data }} => {{ {unk_disc} write_varint32(__buf, u32::try_from(data.len()).map_err(|_| Error::InvalidLength)?); __buf.extend_from_slice(data); }}");
+                g.dedent();
+                g.line("}\nOk(())");
+            });
+            self.blank();
+        }
+    }
+
+    fn emit_bitset_writers(&mut self) {
+        let latest = latest_by_name(&self.schema.bitsets.bitsets);
+        for (id, bs) in sorted_by_id(&self.schema.bitsets.bitsets) {
+            let (width, lw) = (bs.byte_width(), latest[&id.name].1.byte_width());
+            let body = if width == lw {
+                "write_fixed_bytes(__buf, &__value.0);".into()
+            } else if width < lw {
+                format!("__buf.extend_from_slice(&__value.0[..{width}]);")
+            } else {
+                format!("let mut flags = [0u8; {width}]; flags[..{lw}].copy_from_slice(&__value.0); write_fixed_bytes(__buf, &flags);")
+            };
+            ln!(self, "#[allow(dead_code)]\nfn write_{}(__buf: &mut Vec<u8>, __value: &{}) {{ {body} }}\n", record_codec_name(id), id.name);
+        }
+    }
+
+    fn emit_mapped_fields(&mut self, items: &[MappedField<'_>], tail: Option<Tail>, vn: bool) {
+        let opt: Vec<_> = items.iter().filter(|m| matches!(m.source_ty, ResolvedTypeRef::Optional(_))).collect();
+        if !opt.is_empty() {
+            ln!(self, "let mut __header = [0u8; {}];", opt.len().div_ceil(8));
+            for (bit, m) in opt.iter().enumerate() {
+                let Some(dst) = m.target else { continue };
+                let val = format!("__value.{}", dst.name);
+                let cond = if dst.lazy && dst.ty == *m.source_ty {
+                    format!("match &{val} {{ LazyView::Raw {{ buf, .. }} => !buf.is_empty(), LazyView::Owned(v) => v.is_some() }}")
+                } else if dst.lazy {
+                    continue;
+                } else if matches!(dst.ty, ResolvedTypeRef::Optional(_)) {
+                    format!("{val}.is_some()")
+                } else {
+                    ln!(self, "__header[{}] |= 1 << {};", bit / 8, bit % 8);
+                    continue;
+                };
+                ln!(self, "if {cond} {{ __header[{}] |= 1 << {}; }}", bit / 8, bit % 8);
+            }
+            self.line("write_fixed_bytes(__buf, &__header);");
+        }
+        for (i, m) in items.iter().enumerate() {
+            if let Some(kind) = tail.filter(|_| i + 1 == items.len()) {
+                self.emit_versioned_tail_write(m.source_ty, m.target, kind);
                 continue;
             }
-            w.line(&format!("{name}::{}(__payload) => {{", variant.name));
-            w.indent();
-            emit_union_variant_constraint_guard(&variant.payload, "__payload", &variant.name, w);
-            // suffixed literal (`3u8`), not `3 as u8` — clippy flags a redundant cast on a constant.
-            w.line(&format!(
-                "{write_prim}(__buf, {}{rust_int});",
-                variant.discriminant
-            ));
-            if is_string(tail_value_type(&variant.payload)) {
-                w.line("write_varint32(__buf, u32::try_from(__payload.len()).map_err(|_| Error::InvalidLength)?);");
-                w.line("__buf.extend_from_slice(__payload.as_bytes());");
-            } else {
-                w.line("let mut __tmp = Vec::new();");
-                emit_union_payload_write(schema, &variant.payload, w);
-                w.line("write_varint32(__buf, u32::try_from(__tmp.len()).map_err(|_| Error::InvalidLength)?);");
-                w.line("__buf.extend_from_slice(&__tmp);");
+            let (src_ty, src_opt) = m.source_ty.split_optional();
+            let def = |g: &mut Self| {
+                if !src_opt {
+                    g.emit_vn_default_write(src_ty);
+                }
+            };
+            let Some(dst) = m.target else {
+                def(self);
+                continue;
+            };
+            if dst.lazy {
+                if dst.ty == *m.source_ty {
+                    self.emit_lazy_op(&dst.name, &dst.ty, true);
+                } else {
+                    def(self);
+                }
+                continue;
             }
-            w.dedent();
-            w.line("}");
+            let (dst_ty, dst_opt) = dst.ty.split_optional();
+            let acc = format!("__value.{}", dst.name);
+            let write_body = |a: &str, is_ref: bool, g: &mut Self| {
+                if src_ty == dst_ty {
+                    g.emit_write_expr(src_ty, a, vn, is_ref);
+                } else {
+                    g.emit_vn_cast_value(src_ty, dst_ty, a, is_ref);
+                }
+            };
+            if dst_opt {
+                ln!(self, "if let Some(__item) = &{acc} {{");
+                self.indent();
+                write_body(&deref_if_copy(dst_ty, "__item"), true, self);
+                self.dedent();
+                if !src_opt {
+                    self.line("} else {");
+                    self.indent();
+                    def(self);
+                    self.dedent();
+                }
+                self.line("}");
+            } else {
+                write_body(&acc, false, self);
+            }
         }
-        w.line(&format!("{name}::Unknown {{ discriminant, data }} => {{"));
-        w.indent();
-        if overflow_possible {
-            w.line(&format!(
-                "if *discriminant > {max_value} {{ return Err(Error::DiscriminantOverflow); }}"
-            ));
-            w.line(&format!(
-                "{write_prim}(__buf, *discriminant as {rust_int});"
-            ));
-        } else {
-            // no cast needed: declared type already matches this version's width.
-            w.line(&format!("{write_prim}(__buf, *discriminant);"));
+    }
+
+    fn emit_type_writers(&mut self) {
+        let latest = latest_by_name(&self.schema.types.types);
+        for (id, r) in sorted_by_id(&self.schema.types.types) {
+            let (_, target) = latest[&id.name];
+            let name = &id.name;
+            for (suffix, fields, tail) in r.codec_layouts() {
+                let (buf, val) = if r.fields.is_empty() { ("_buf", "_value") } else { ("__buf", "__value") };
+                let (lt, fallible) = (lt_tag(self.ctx.borrows_input(name)), self.ctx.fallible_encode(name));
+                let ret = if fallible { " -> PojocResult<()>" } else { "" };
+                let ex = intern_write_param(lt, self.ctx.record_uses_intern(id));
+                let by_id: HashMap<_, _> = target.fields.iter().map(|f| (f.id, f)).collect();
+                let mapped: Vec<_> = fields.iter().map(|f| MappedField { source_ty: &f.ty, target: by_id.get(&f.id).copied() }).collect();
+                self.sc(
+                    format_args!(
+                        "#[allow(dead_code)]\nfn write_{}{suffix}{lt}({buf}: &mut Vec<u8>, {val}: &{name}{lt}{ex}){ret} {{",
+                        record_codec_name(id)
+                    ),
+                    |g| {
+                        if fallible && val == "__value" {
+                            for f in &target.fields {
+                                g.emit_constraint_guard(f, &format!("{val}.{}", f.name));
+                            }
+                        }
+                        g.emit_mapped_fields(&mapped, tail, !std::ptr::eq(r, target));
+                        if fallible {
+                            g.line("Ok(())");
+                        }
+                    },
+                );
+                self.blank();
+            }
         }
-        w.line(
-            "write_varint32(__buf, u32::try_from(data.len()).map_err(|_| Error::InvalidLength)?);",
+    }
+
+    pub(super) fn emit_write_expr(&mut self, ty: &ResolvedTypeRef, acc: &str, vn: bool, is_ref: bool) {
+        use ResolvedTypeRef::*;
+        let info = self.ctx.type_info(ty);
+        match ty {
+            Scalar(id) if is_primitive(&id.name) => ln!(self, "{}(__buf, {acc});", info.write_fn),
+            Enum(id, width) => self.emit_enum_write(id, *width, acc, vn),
+            Union(id) => ln!(
+                self,
+                "write_{}(__buf, {}{})?;",
+                record_codec_name(id),
+                ref_arg(acc, is_ref),
+                if self.ctx.union_write_uses_intern(id) { ", __interner" } else { "" }
+            ),
+            Bitset(..) | FixedString(_) => ln!(self, "{}(__buf, {});", info.write_fn, ref_arg(acc, is_ref)),
+            Scalar(id) => ln!(
+                self,
+                "{}(__buf, {}{}){};",
+                info.write_fn,
+                ref_arg(acc, is_ref),
+                if self.ctx.record_uses_intern(id) { ", __interner" } else { "" },
+                if self.ctx.fallible_encode(&id.name) { "?" } else { "" }
+            ),
+            Array(inner) | FixedArray(inner, _) => {
+                let fixed = matches!(ty, FixedArray(..));
+                if matches!(inner.as_ref(), Scalar(id) if is_bulk_castable_scalar(&id.name)) {
+                    if fixed {
+                        ln!(self, "write_fixed_pod_array(__buf, {});", ref_arg(acc, is_ref));
+                    } else {
+                        ln!(self, "write_pod_array(__buf, {acc}.as_slice());");
+                    }
+                    return;
+                }
+                if !fixed {
+                    ln!(self, "write_array_len(__buf, {acc}.len());");
+                }
+                self.sc(format_args!("for __item in {acc}.iter() {{"), |g| {
+                    g.emit_write_expr(inner, &deref_if_copy(inner, "__item"), vn, true)
+                });
+            }
+            DeltaArray(_) => ln!(self, "write_delta_array(__buf, {acc}.as_slice());"),
+            FixedDeltaArray(..) => ln!(self, "write_fixed_delta_array(__buf, &{acc}[..]);"),
+            Map(k, v) | FixedMap(k, v, _) => {
+                let iter = match ty {
+                    FixedMap(_, _, n) => {
+                        ln!(self, "assert_eq!({acc}.inner.len(), {n}, \"FixedMap length mismatch\");");
+                        format!("{acc}.inner.iter()")
+                    }
+                    _ => {
+                        ln!(self, "write_array_len(__buf, {acc}.len());");
+                        format!("{acc}.iter()")
+                    }
+                };
+                self.sc(format_args!("for (__k, __v) in {iter} {{"), |g| {
+                    g.emit_write_expr(k, &deref_if_copy(k, "__k"), vn, true);
+                    g.emit_write_expr(v, &deref_if_copy(v, "__v"), vn, true);
+                });
+            }
+            Tuple(els) => {
+                for (i, e) in els.iter().enumerate() {
+                    self.emit_write_expr(e, &format!("{acc}.{i}"), vn, false);
+                }
+            }
+            VFloat { min, step, backing, .. } => {
+                ln!(self, "{}(__buf, (({acc} as f64 - {min}f64) / {step}f64).round() as {});", info.write_fn, backing.rust_int_type())
+            }
+            Optional(inner) => self.sc(format_args!("match &{acc} {{\n    Some(__val) => {{ write_u8(__buf, 1);"), |g| {
+                g.indent();
+                g.emit_write_expr(inner, &deref_if_copy(inner, "__val"), vn, true);
+                g.dedent();
+                g.line("}\nNone => write_u8(__buf, 0),");
+            }),
+            Boxed(inner) => {
+                let (a, sr) = unwrap_boxed(inner, acc, is_ref);
+                self.emit_write_expr(inner, &a, vn, sr);
+            }
+            Constrained { inner, .. } => self.emit_write_expr(inner, acc, vn, is_ref),
+            Interned(_) => ln!(self, "write_varint64(__buf, __interner.intern({acc}) as u64);"),
+            ImportedSchema { alias, root_name, .. } => ln!(
+                self,
+                "{}(__buf, {}){};",
+                info.write_fn,
+                ref_arg(acc, is_ref),
+                if self.ctx.fallible_encode(&format!("{}::{root_name}", alias.to_snake_case())) { "?" } else { "" }
+            ),
+        }
+    }
+
+    fn emit_encode_vn_fn(&mut self, vl: &'a VersionLineage, lt: &str, prefix: &str, tail: Option<Tail>) {
+        let (name, v, fallible) = (&self.schema.name_hint, vl.version, self.ctx.fallible_encode(&self.schema.name_hint));
+        let (ret, interning, params) = (
+            if fallible { " -> PojocResult<()>" } else { "" },
+            version_uses_intern(self.schema, &vl.fields),
+            format!("__buf: &mut Vec<u8>, __value: &{name}{lt}"),
         );
-        w.line("__buf.extend_from_slice(data);");
-        w.dedent();
-        w.line("}");
-        w.dedent();
-        w.line("}");
-        w.line("Ok(())");
-        w.dedent();
-        w.line("}");
-        w.blank();
-    }
-}
-
-fn emit_bitset_writers(schema: &ResolvedSchema, w: &mut CodeWriter) {
-    let latest = latest_by_name(&schema.bitsets.bitsets);
-    let mut versions: Vec<_> = schema.bitsets.bitsets.iter().collect();
-    versions.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name).then(a.version.cmp(&b.version)));
-    for (id, bitset) in versions {
-        let name = &id.name;
-        let width = bitset.byte_width();
-        let latest_width = latest[name].1.byte_width();
-        w.line("#[allow(dead_code)]");
-        w.line(&format!(
-            "fn write_{}_v{}(__buf: &mut Vec<u8>, __value: &{name}) {{",
-            name.to_snake_case(),
-            id.version
-        ));
-        w.indent();
-        if width == latest_width {
-            w.line("write_fixed_bytes(__buf, &__value.0);");
-        } else if width < latest_width {
-            w.line(&format!("__buf.extend_from_slice(&__value.0[..{width}]);"));
+        let head = if interning {
+            let generics = if lt.is_empty() { "<const VERSION_LEN: usize>" } else { "<'buf, const VERSION_LEN: usize>" };
+            ln!(self, "pub fn encode_{prefix}v{v}{lt}({params}){ret} {{ encode_{prefix}interned_v{v}(__buf, __value, &[]) }}\n");
+            format!("fn encode_{prefix}interned_v{v}{generics}({params}, __version: &[u8; VERSION_LEN]){ret} {{")
         } else {
-            w.line(&format!("let mut flags = [0u8; {width}];"));
-            w.line(&format!(
-                "flags[..{latest_width}].copy_from_slice(&__value.0);"
-            ));
-            w.line("write_fixed_bytes(__buf, &flags);");
-        }
-        w.dedent();
-        w.line("}");
-        w.blank();
-    }
-}
-
-fn emit_type_writers(schema: &ResolvedSchema, w: &mut CodeWriter) {
-    let latest = latest_by_name(&schema.types.types);
-    let mut records: Vec<_> = schema.types.types.iter().collect();
-    records.sort_by_key(|(id, _)| (&id.name, id.version));
-    for (id, resolved) in records {
-        let (_, target) = latest[&id.name];
-        emit_type_writer(schema, id, resolved, target, None, w);
-        if let Some(bounded) = &resolved.bounded {
-            emit_type_writer(schema, id, resolved, target, Some(bounded), w);
-        }
-    }
-}
-
-fn emit_type_writer(
-    schema: &ResolvedSchema,
-    id: &TypeId,
-    resolved: &ResolvedType,
-    target: &ResolvedType,
-    bounded: Option<&BoundedRecordLayout>,
-    w: &mut CodeWriter,
-) {
-    let name = &id.name;
-    let suffix = if bounded.is_some() { "_bounded" } else { "" };
-    let tail = bounded.map(|layout| layout.tail);
-    let fields = bounded.map_or(resolved.fields.as_slice(), |layout| &layout.fields);
-    let (__buf, val) = if resolved.fields.is_empty() {
-        ("_buf", "_value")
-    } else {
-        ("__buf", "__value")
-    };
-    let lt = if is_infected(name) { "<'buf>" } else { "" };
-    let fallible = is_constraint_infected(name);
-    let ret = if fallible { " -> PojocResult<()>" } else { "" };
-    let interning = is_intern_infected(id);
-    let extra_param = if interning {
-        if lt.is_empty() {
-            ", __interner: &mut InternBuilder<'_>"
-        } else {
-            ", __interner: &mut InternBuilder<'buf>"
-        }
-    } else {
-        ""
-    };
-    w.line("#[allow(dead_code)]");
-    w.line(&format!(
-        "fn write_{}{suffix}{lt}({__buf}: &mut Vec<u8>, {val}: &{name}{lt}{extra_param}){ret} {{",
-        record_codec_name(id)
-    ));
-    w.indent();
-    if fallible && val == "__value" {
-        for field in &target.fields {
-            emit_constraint_guard(field, &format!("{val}.{}", field.name), w);
-        }
-    }
-    if std::ptr::eq(resolved, target) {
-        emit_optional_header_write(fields, w);
-        emit_fields_write_loop(schema, fields, tail, w);
-    } else {
-        emit_record_version_write(schema, fields, target, tail, w);
-    }
-    if fallible {
-        w.line("Ok(())");
-    }
-    w.dedent();
-    w.line("}");
-    w.blank();
-}
-
-fn emit_union_payload_write(
-    schema: &ResolvedSchema,
-    payload: &ResolvedTypeRef,
-    w: &mut CodeWriter,
-) {
-    match payload {
-        ResolvedTypeRef::Scalar(id) if !is_primitive(&id.name) => {
-            // __payload is already &T here
-            let q = if is_constraint_infected(&id.name) {
-                "?"
-            } else {
-                ""
-            };
-            let extra = if is_intern_infected(id) {
-                ", __interner"
-            } else {
-                ""
-            };
-            let suffix = if schema
-                .types
-                .types
-                .get(id)
-                .is_some_and(|r| r.bounded.is_some())
-            {
-                "_bounded"
-            } else {
-                ""
-            };
-            w.line(&format!(
-                "write_{}{suffix}(&mut __tmp, __payload{extra}){q};",
-                record_codec_name(id)
-            ));
-        }
-        _ => {
-            w.line("{");
-            w.indent();
-            w.line("let __buf = &mut __tmp;");
-            let accessor = deref_if_copy(payload, "__payload");
-            emit_write_expr(payload, &accessor, None, true, w);
-            w.dedent();
-            w.line("}");
-        }
-    }
-}
-
-fn emit_optional_header_write(fields: &[FieldIR], w: &mut CodeWriter) {
-    let opt: Vec<&FieldIR> = fields
-        .iter()
-        .filter(|f| matches!(f.ty, ResolvedTypeRef::Optional(_)))
-        .collect();
-    let header_bytes = opt.len().div_ceil(8);
-    if header_bytes == 0 {
-        return;
-    }
-    w.line(&format!("let mut __header = [0u8; {header_bytes}];"));
-    for (idx, f) in opt.iter().enumerate() {
-        w.line(&format!(
-            "if __value.{}.is_some() {{ __header[{}] |= 1 << {}; }}",
-            f.name,
-            idx / 8,
-            idx % 8
-        ));
-    }
-    w.line("write_fixed_bytes(__buf, &__header);");
-}
-
-fn emit_fields_write_loop(
-    schema: &ResolvedSchema,
-    fields: &[FieldIR],
-    tail: Option<Tail>,
-    w: &mut CodeWriter,
-) {
-    for (index, field) in fields.iter().enumerate() {
-        let tail = tail.filter(|_| index + 1 == fields.len());
-        if field.lazy {
-            emit_lazy_encode(&field.name, &field.ty, schema, w);
-            continue;
-        }
-        let accessor = format!("__value.{}", field.name);
-        match &field.ty {
-            ResolvedTypeRef::Optional(inner) => {
-                w.line(&format!("if let Some(__val) = &{accessor} {{"));
-                w.indent();
-                if let Some(tail) = tail {
-                    tail::write(inner, tail, "__val", w);
-                } else {
-                    emit_write_expr(inner, &deref_if_copy(inner, "__val"), None, true, w);
-                }
-                w.dedent();
-                w.line("}");
-            }
-            _ if tail.is_some() => tail::write(&field.ty, tail.unwrap(), &accessor, w),
-            _ => emit_write_expr(&field.ty, &accessor, None, false, w),
-        }
-    }
-}
-
-pub(crate) fn emit_write_expr(
-    ty: &ResolvedTypeRef,
-    accessor: &str,
-    vn: Option<&ResolvedSchema>,
-    is_ref: bool,
-    w: &mut CodeWriter,
-) {
-    let info = type_info(ty);
-    match ty {
-        ResolvedTypeRef::Scalar(id) if is_primitive(&id.name) => {
-            w.line(&format!("{}(__buf, {accessor});", info.write_fn));
-        }
-
-        ResolvedTypeRef::Enum(id, width) => {
-            let (rust_int, _, write_prim) = width_prim_names(*width);
-            if let Some(schema) = vn {
-                // if id is the latest enum version every variant is in range,
-                // so the clamp branch below is dead, skip it
-                let latest_enum_version = schema
-                    .enums
-                    .enums
-                    .keys()
-                    .filter(|k| k.name == id.name)
-                    .map(|k| k.version)
-                    .max();
-                if latest_enum_version == Some(id.version) {
-                    w.line(&format!("{write_prim}(__buf, {accessor} as {rust_int});"));
-                } else {
-                    let max = schema
-                        .enums
-                        .enums
-                        .get(id)
-                        .and_then(|e| e.variants.iter().map(|v| v.wire_value).max())
-                        .unwrap_or(0);
-                    w.line(&format!(
-                        "{{ let __disc = {accessor} as u32; \
-                         {write_prim}(__buf, if __disc <= {max} {{ __disc as {rust_int} }} else {{ 0{rust_int} }}); }}"
-                    ));
-                }
-            } else {
-                w.line(&format!("{write_prim}(__buf, {accessor} as {rust_int});"));
-            }
-        }
-
-        ResolvedTypeRef::Union(id) => {
-            // union writers are always fallible: a discriminant too wide for
-            // this version's width is a genuine encode error.
-            let extra = if is_union_write_intern_infected(id) {
-                ", __interner"
-            } else {
-                ""
-            };
-            w.line(&format!(
-                "write_{}_v{}(__buf, {}{accessor}{extra})?;",
-                id.name.to_snake_case(),
-                id.version,
-                if is_ref { "" } else { "&" }
-            ));
-        }
-
-        ResolvedTypeRef::Bitset(_, _) => {
-            w.line(&format!(
-                "{}(__buf, {}{accessor});",
-                info.write_fn,
-                if is_ref { "" } else { "&" }
-            ));
-        }
-
-        ResolvedTypeRef::Scalar(id) => {
-            let q = if is_constraint_infected(&id.name) {
-                "?"
-            } else {
-                ""
-            };
-            let extra = if is_intern_infected(id) {
-                ", __interner"
-            } else {
-                ""
-            };
-            w.line(&format!(
-                "{}(__buf, {}{accessor}{extra}){q};",
-                info.write_fn,
-                if is_ref { "" } else { "&" }
-            ));
-        }
-
-        ResolvedTypeRef::Array(inner) => {
-            if let ResolvedTypeRef::Scalar(id) = inner.as_ref()
-                && is_bulk_castable_scalar(&id.name)
-            {
-                w.line(&format!("write_pod_array(__buf, {accessor}.as_slice());"));
-                return;
-            }
-            w.line(&format!("write_array_len(__buf, {accessor}.len());"));
-            w.line(&format!("for __item in {accessor}.iter() {{"));
-            w.indent();
-            emit_write_expr(inner, &deref_if_copy(inner, "__item"), vn, true, w);
-            w.dedent();
-            w.line("}");
-        }
-
-        ResolvedTypeRef::FixedArray(inner, _) => {
-            if let ResolvedTypeRef::Scalar(id) = inner.as_ref()
-                && is_bulk_castable_scalar(&id.name)
-            {
-                w.line(&format!(
-                    "write_fixed_pod_array(__buf, {}{accessor});",
-                    if is_ref { "" } else { "&" }
-                ));
-                return;
-            }
-            w.line(&format!("for __item in {accessor}.iter() {{"));
-            w.indent();
-            emit_write_expr(inner, &deref_if_copy(inner, "__item"), vn, true, w);
-            w.dedent();
-            w.line("}");
-        }
-
-        ResolvedTypeRef::DeltaArray(_) => {
-            w.line(&format!("write_delta_array(__buf, {accessor}.as_slice());"));
-        }
-
-        ResolvedTypeRef::FixedDeltaArray(_, _) => {
-            w.line(&format!("write_fixed_delta_array(__buf, &{accessor}[..]);"));
-        }
-
-        ResolvedTypeRef::FixedString(_) => {
-            w.line(&format!(
-                "{}(__buf, {}{accessor});",
-                info.write_fn,
-                if is_ref { "" } else { "&" }
-            ));
-        }
-
-        ResolvedTypeRef::Map(k_ty, v_ty) => {
-            w.line(&format!("write_array_len(__buf, {accessor}.len());"));
-            w.line(&format!("for (__k, __v) in {accessor}.iter() {{"));
-            w.indent();
-            emit_write_expr(k_ty, &deref_if_copy(k_ty, "__k"), vn, true, w);
-            emit_write_expr(v_ty, &deref_if_copy(v_ty, "__v"), vn, true, w);
-            w.dedent();
-            w.line("}");
-        }
-
-        ResolvedTypeRef::FixedMap(k_ty, v_ty, n) => {
-            w.line(&format!(
-                "assert_eq!({accessor}.inner.len(), {n}, \"FixedMap length mismatch\");"
-            ));
-            w.line(&format!("for (__k, __v) in {accessor}.inner.iter() {{"));
-            w.indent();
-            emit_write_expr(k_ty, &deref_if_copy(k_ty, "__k"), vn, true, w);
-            emit_write_expr(v_ty, &deref_if_copy(v_ty, "__v"), vn, true, w);
-            w.dedent();
-            w.line("}");
-        }
-
-        ResolvedTypeRef::Tuple(elements) => {
-            for (i, elem) in elements.iter().enumerate() {
-                emit_write_expr(elem, &format!("{accessor}.{i}"), vn, false, w);
-            }
-        }
-
-        ResolvedTypeRef::VFloat {
-            min, step, backing, ..
-        } => {
-            w.line(&format!(
-                "{}(__buf, (({accessor} as f64 - {min}f64) / {step}f64).round() as {});",
-                info.write_fn,
-                backing.rust_int_type()
-            ));
-        }
-
-        ResolvedTypeRef::Optional(inner) => {
-            w.line(&format!("match &{accessor} {{"));
-            w.indent();
-            w.line("Some(__val) => {");
-            w.indent();
-            w.line("write_u8(__buf, 1);");
-            emit_write_expr(inner, &deref_if_copy(inner, "__val"), vn, true, w);
-            w.dedent();
-            w.line("}");
-            w.line("None => write_u8(__buf, 0),");
-            w.dedent();
-            w.line("}");
-        }
-
-        ResolvedTypeRef::Boxed(inner) => {
-            // Box<T> auto-derefs to &T, so non-Copy inner types need no manual
-            // deref (avoids clippy's explicit_auto_deref); Copy primitives still
-            // need deref_if_copy's explicit *
-            let boxed_ref = if is_ref {
-                accessor.to_string()
-            } else {
-                format!("&{accessor}")
-            };
-            let derefed = deref_if_copy(inner, &boxed_ref);
-            let now_a_value = derefed != boxed_ref;
-            emit_write_expr(inner, &derefed, vn, !now_a_value, w);
-        }
-
-        // transparent on the wire, constraint check is emitted separately by the caller
-        ResolvedTypeRef::Constrained { inner, .. } => {
-            emit_write_expr(inner, accessor, vn, is_ref, w)
-        }
-
-        // accessor is always already &str here, no dereffing needed regardless of is_ref
-        ResolvedTypeRef::Interned(_) => {
-            w.line(&format!(
-                "write_varint64(__buf, __interner.intern({accessor}) as u64);"
-            ));
-        }
-
-        ResolvedTypeRef::ImportedSchema {
-            alias, root_name, ..
-        } => {
-            let qualified = format!("{}::{root_name}", alias.to_snake_case());
-            let q = if is_constraint_infected(&qualified) {
-                "?"
-            } else {
-                ""
-            };
-            w.line(&format!(
-                "{}(__buf, {}{accessor}){q};",
-                info.write_fn,
-                if is_ref { "" } else { "&" }
-            ));
-        }
-    }
-}
-
-fn emit_encode_vn_fn(
-    schema: &ResolvedSchema,
-    vl: &VersionLineage,
-    lt: &str,
-    prefix: &str,
-    tail: Option<Tail>,
-    w: &mut CodeWriter,
-) {
-    let name = &schema.name_hint;
-    let v = vl.version;
-    let fallible = is_constraint_infected(name);
-    let ret = if fallible { " -> PojocResult<()>" } else { "" };
-    // per-version check, not is_intern_infected(name) — this version's wire
-    // format shouldn't gain an intern table just because a later version added one
-    let interning = crate::codegen::version_uses_intern(schema, &vl.fields);
-
-    let params = format!("__buf: &mut Vec<u8>, __value: &{name}{lt}");
-    w.line(&format!("pub fn encode_{prefix}v{v}{lt}({params}){ret} {{"));
-    if interning {
-        w.indent();
-        w.line(&format!(
-            "encode_{prefix}interned_v{v}(__buf, __value, &[])"
-        ));
-        w.dedent();
-        w.line("}");
-        w.blank();
-        let generics = if lt.is_empty() {
-            "<const VERSION_LEN: usize>"
-        } else {
-            "<'buf, const VERSION_LEN: usize>"
+            format!("pub fn encode_{prefix}v{v}{lt}({params}){ret} {{")
         };
-        w.line(&format!(
-            "fn encode_{prefix}interned_v{v}{generics}({params}, __version: &[u8; VERSION_LEN]){ret} {{"
-        ));
+        let mapped = self.version_fields(vl);
+        self.sc(head, |g| {
+            if fallible { for f in &g.schema.versions.last().unwrap().fields { g.emit_constraint_guard(f, &format!("__value.{}", f.name)); } }
+            if interning {
+                g.line("let mut __interner_owned = InternBuilder::new();\nlet __interner = &mut __interner_owned;\nlet mut __scratch: Vec<u8> = Vec::new();");
+                g.sc("{ let __buf = &mut __scratch;", |g| g.emit_mapped_fields(&mapped, tail, true));
+                g.line("write_interned_payload(__buf, __version, &__interner_owned.finish_table(), &__scratch);");
+            } else { g.emit_mapped_fields(&mapped, tail, true); }
+            if fallible { g.line("Ok(())"); }
+        });
     }
-    w.indent();
 
-    if fallible {
-        // validated against the current struct, not this version's historical shape
-        for field in &schema.versions.last().unwrap().fields {
-            emit_constraint_guard(field, &format!("__value.{}", field.name), w);
+    fn emit_versioned_tail_write(&mut self, source: &ResolvedTypeRef, target: Option<&FieldIR>, kind: Tail) {
+        let opt = matches!(source, ResolvedTypeRef::Optional(_));
+        let Some(target) = target else {
+            if !opt {
+                self.emit_tail_empty(kind);
+            }
+            return;
+        };
+        let emit_val = |v: &str, g: &mut Self| {
+            if let Tail::Strings(Some(n)) = kind
+                && matches!(tail_value_type(&target.ty), ResolvedTypeRef::Map(..))
+            {
+                ln!(g, "let __items: [&str; {n}] = std::array::from_fn(|i| {v}.get(&(i as i32)).copied().unwrap_or_default());");
+                g.emit_tail_write(source, kind, "__items");
+            } else {
+                g.emit_tail_write(source, kind, v);
+            }
+        };
+        let emit_owned = |val: &str, g: &mut Self| {
+            if matches!(target.ty, ResolvedTypeRef::Optional(_)) {
+                ln!(g, "if let Some(__item) = &{val} {{");
+                g.indent();
+                emit_val("__item", g);
+                g.dedent();
+                if !opt && tail_empty_size(kind) != 0 {
+                    g.line("} else {");
+                    g.indent();
+                    g.emit_tail_empty(kind);
+                    g.dedent();
+                }
+                g.line("}");
+            } else {
+                emit_val(val, g);
+            }
+        };
+        let val = format!("__value.{}", target.name);
+        if !target.lazy {
+            emit_owned(&val, self);
+            return;
         }
-    }
-
-    if interning {
-        // string table must precede fields on wire but needs every intern field
-        // visited first, so encode fields into a scratch buffer and prepend the table after
-        w.line("let mut __interner_owned = InternBuilder::new();");
-        w.line("let __interner = &mut __interner_owned;");
-        w.line("let mut __scratch: Vec<u8> = Vec::new();");
-        w.line("{");
-        w.indent();
-        w.line("let __buf = &mut __scratch;");
-    }
-
-    // same fixed-first reordering the decoder uses, keeps wire order matching
-    let ordered = &vl.fields;
-    let opt_fields: Vec<&FieldLineage> = ordered
-        .iter()
-        .filter(|fl| matches!(fl.source_ty, ResolvedTypeRef::Optional(_)))
-        .collect();
-    let header_bytes = opt_fields.len().div_ceil(8);
-    if header_bytes > 0 {
-        w.line(&format!("let mut __header = [0u8; {header_bytes}];"));
-        for (idx, fl) in opt_fields.iter().enumerate() {
-            emit_vn_optional_header_bit(schema, fl, idx / 8, idx % 8, w);
-        }
-        w.line("write_fixed_bytes(__buf, &__header);");
-    }
-
-    for (index, fl) in ordered.iter().enumerate() {
-        if let Some(tail) = tail.filter(|_| index + 1 == ordered.len()) {
-            emit_tail_field_write(schema, fl, tail, w);
-        } else if let ResolvedTypeRef::Optional(inner_src) = &fl.source_ty {
-            emit_vn_optional_body(schema, fl, inner_src, w);
-        } else {
-            emit_vn_nonoptional_field(schema, fl, w);
-        }
-    }
-
-    if interning {
-        w.dedent();
-        w.line("}");
-        w.line(
-            "write_interned_payload(__buf, __version, &__interner_owned.finish_table(), &__scratch);",
-        );
-    }
-
-    if fallible {
-        w.line("Ok(())");
-    }
-    w.dedent();
-    w.line("}");
-}
-
-fn emit_tail_field_write(
-    schema: &ResolvedSchema,
-    field: &FieldLineage,
-    kind: Tail,
-    w: &mut CodeWriter,
-) {
-    let target = match &field.mapping {
-        FieldMapping::Discard => None,
-        FieldMapping::PassThrough { target_name } | FieldMapping::Cast { target_name, .. } => {
-            schema
-                .versions
-                .last()
-                .unwrap()
-                .fields
-                .iter()
-                .find(|f| f.name == *target_name)
-        }
-    };
-    emit_versioned_tail_write(&field.source_ty, target, kind, w);
-}
-
-fn emit_versioned_tail_write(
-    source: &ResolvedTypeRef,
-    target: Option<&FieldIR>,
-    kind: Tail,
-    w: &mut CodeWriter,
-) {
-    let optional = matches!(source, ResolvedTypeRef::Optional(_));
-    let Some(target) = target else {
-        if !optional {
-            tail::write_empty(kind, w);
-        }
-        return;
-    };
-    let value = format!("__value.{}", target.name);
-    let target_optional = matches!(target.ty, ResolvedTypeRef::Optional(_));
-    if target.lazy {
         if *source != target.ty {
-            if !optional {
-                tail::write_empty(kind, w);
+            if !opt {
+                self.emit_tail_empty(kind);
             }
             return;
         }
-        w.line(&format!("match &{value} {{"));
-        w.indent();
-        w.line("LazyView::Raw { buf, .. } => {");
-        w.indent();
-        if optional {
-            w.line("if !buf.is_empty() {");
-            w.indent();
-        }
-        match kind {
-            Tail::String | Tail::FixedItems(_) => {
-                w.line("let mut __start = 0;");
-                w.line("if read_array_len(buf, &mut __start).is_ok() {");
-                w.indent();
-                w.line("__buf.extend_from_slice(&buf[__start..]);");
-                w.dedent();
-                w.line("}");
-            }
-            Tail::Strings(_) => {
-                w.line("let mut __pos = &mut 0;");
-                w.line("let __value = { let __buf = buf;");
-                w.indent();
-                w.line(&format!(
-                    "(|| -> PojocResult<_> {{ Ok({}) }})()",
-                    super::decode::emit_read_expr(tail_value_type(source))
-                ));
-                w.dedent();
-                w.line("};");
-                w.line("if let Ok(__items) = __value {");
-                w.indent();
-                tail::write(source, kind, "__items", w);
-                w.dedent();
-                w.line("} else {");
-                w.indent();
-                tail::write_empty(kind, w);
-                w.dedent();
-                w.line("}");
-            }
-        }
-        if optional {
-            w.dedent();
-            w.line("}");
-        }
-        w.dedent();
-        w.line("}");
-        w.line("LazyView::Owned(__owned) => {");
-        w.indent();
-    }
-    let value = if target.lazy { "__owned" } else { &value };
-    if target_optional {
-        w.line(&format!("if let Some(__item) = &{value} {{"));
-        w.indent();
-    }
-    let value = if target_optional { "__item" } else { value };
-    emit_tail_write_value(source, &target.ty, kind, value, w);
-    if target_optional {
-        w.dedent();
-        if !optional && tail::empty_size(kind) != 0 {
-            w.line("} else {");
-            w.indent();
-            tail::write_empty(kind, w);
-            w.dedent();
-        }
-        w.line("}");
-    }
-    if target.lazy {
-        w.dedent();
-        w.line("}");
-        w.dedent();
-        w.line("}");
-    }
-}
-
-fn emit_vn_optional_header_bit(
-    schema: &ResolvedSchema,
-    fl: &FieldLineage,
-    byte_idx: usize,
-    bit_idx: usize,
-    w: &mut CodeWriter,
-) {
-    match &fl.mapping {
-        FieldMapping::Discard => {}
-        FieldMapping::PassThrough { target_name } => {
-            let target_is_lazy = schema
-                .versions
-                .last()
-                .unwrap()
-                .fields
-                .iter()
-                .find(|f| f.name == *target_name)
-                .unwrap()
-                .lazy;
-            if target_is_lazy {
-                w.line(&format!(
-                    "if match &__value.{target_name} {{ \
-                         LazyView::Raw {{ buf, .. }} => !buf.is_empty(), \
-                         LazyView::Owned(__val) => __val.is_some(), \
-                     }} {{ __header[{byte_idx}] |= 1 << {bit_idx}; }}"
-                ));
-            } else {
-                w.line(&format!(
-                    "if __value.{target_name}.is_some() {{ __header[{byte_idx}] |= 1 << {bit_idx}; }}"
-                ));
-            }
-        }
-        FieldMapping::Cast {
-            target_name, to, ..
-        } => {
-            let target_is_lazy = schema
-                .versions
-                .last()
-                .unwrap()
-                .fields
-                .iter()
-                .find(|f| f.name == *target_name)
-                .unwrap()
-                .lazy;
-            if !target_is_lazy {
-                if matches!(to, ResolvedTypeRef::Optional(_)) {
-                    w.line(&format!(
-                        "if __value.{target_name}.is_some() {{ __header[{byte_idx}] |= 1 << {bit_idx}; }}"
-                    ));
-                } else {
-                    w.line(&format!("__header[{byte_idx}] |= 1 << {bit_idx};"));
-                }
-            }
-        }
-    }
-}
-
-fn emit_vn_optional_body(
-    schema: &ResolvedSchema,
-    fl: &FieldLineage,
-    inner_src: &ResolvedTypeRef,
-    w: &mut CodeWriter,
-) {
-    match &fl.mapping {
-        FieldMapping::Discard => {}
-        FieldMapping::PassThrough { target_name } => {
-            let target_is_lazy = schema
-                .versions
-                .last()
-                .unwrap()
-                .fields
-                .iter()
-                .find(|f| f.name == *target_name)
-                .unwrap()
-                .lazy;
-            if target_is_lazy {
-                emit_lazy_encode(target_name, &fl.source_ty, schema, w);
-            } else {
-                w.line(&format!("if let Some(__val) = &__value.{target_name} {{"));
-                w.indent();
-                emit_write_expr(
-                    inner_src,
-                    &deref_if_copy(inner_src, "__val"),
-                    Some(schema),
-                    true,
-                    w,
-                );
-                w.dedent();
-                w.line("}");
-            }
-        }
-        FieldMapping::Cast {
-            target_name,
-            from,
-            to,
-        } => {
-            let target_is_lazy = schema
-                .versions
-                .last()
-                .unwrap()
-                .fields
-                .iter()
-                .find(|f| f.name == *target_name)
-                .unwrap()
-                .lazy;
-            if !target_is_lazy {
-                match (from, to) {
-                    (ResolvedTypeRef::Optional(f_inner), ResolvedTypeRef::Optional(t_inner)) => {
-                        w.line(&format!("if let Some(__val) = &__value.{target_name} {{"));
-                        w.indent();
-                        emit_vn_cast_value(
-                            schema,
-                            f_inner,
-                            t_inner,
-                            &deref_if_copy(t_inner, "__val"),
-                            true,
-                            w,
-                        );
-                        w.dedent();
-                        w.line("}");
+        self.sc(format_args!("match &{val} {{"), |g| {
+            g.sc("LazyView::Raw { buf, .. } => {", |g| {
+                let raw = |g: &mut Self| match kind {
+                    Tail::String | Tail::FixedItems(_) => g.line("let mut __start = 0; if read_array_len(buf, &mut __start).is_ok() { __buf.extend_from_slice(&buf[__start..]); }"),
+                    Tail::Strings(_) => {
+                        ln!(g, "let mut __pos = &mut 0;\nlet __value = {{ let __buf = buf; (|| -> PojocResult<_> {{ Ok({}) }})() }};\nif let Ok(__items) = __value {{", g.read_expr(tail_value_type(source), false));
+                        g.indent(); g.emit_tail_write(source, kind, "__items"); g.dedent();
+                        g.line("} else {"); g.indent(); g.emit_tail_empty(kind); g.dedent(); g.line("}");
                     }
-                    (ResolvedTypeRef::Optional(f_inner), t_inner) => {
-                        emit_vn_cast_value(
-                            schema,
-                            f_inner,
-                            t_inner,
-                            &format!("__value.{target_name}"),
-                            false,
-                            w,
-                        );
-                    }
-                    _ => {
-                        w.line(&format!("if let Some(__val) = &__value.{target_name} {{"));
-                        w.indent();
-                        emit_write_expr(
-                            inner_src,
-                            &deref_if_copy(inner_src, "__val"),
-                            Some(schema),
-                            true,
-                            w,
-                        );
-                        w.dedent();
-                        w.line("}");
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn emit_vn_nonoptional_field(schema: &ResolvedSchema, fl: &FieldLineage, w: &mut CodeWriter) {
-    match &fl.mapping {
-        FieldMapping::Discard => {
-            emit_vn_default_write(&fl.source_ty, schema, w);
-        }
-        FieldMapping::PassThrough { target_name } => {
-            let target_field = schema
-                .versions
-                .last()
-                .unwrap()
-                .fields
-                .iter()
-                .find(|f| f.name == *target_name)
-                .unwrap();
-            if target_field.lazy {
-                emit_lazy_encode(target_name, &fl.source_ty, schema, w);
-            } else {
-                emit_write_expr(
-                    &fl.source_ty,
-                    &format!("__value.{target_name}"),
-                    Some(schema),
-                    false,
-                    w,
-                );
-            }
-        }
-        FieldMapping::Cast {
-            target_name,
-            from,
-            to,
-        } => {
-            let target_is_lazy = schema
-                .versions
-                .last()
-                .unwrap()
-                .fields
-                .iter()
-                .find(|f| f.name == *target_name)
-                .unwrap()
-                .lazy;
-            if target_is_lazy {
-                emit_vn_default_write(from, schema, w);
-            } else {
-                emit_vn_cast_value(
-                    schema,
-                    from,
-                    to,
-                    &format!("__value.{target_name}"),
-                    false,
-                    w,
-                );
-            }
-        }
-    }
-}
-
-fn emit_record_version_write(
-    schema: &ResolvedSchema,
-    source: &[FieldIR],
-    target: &ResolvedType,
-    tail: Option<Tail>,
-    w: &mut CodeWriter,
-) {
-    let by_id: std::collections::HashMap<_, _> = target.fields.iter().map(|f| (f.id, f)).collect();
-    let optional: Vec<_> = source
-        .iter()
-        .filter(|f| matches!(f.ty, ResolvedTypeRef::Optional(_)))
-        .collect();
-    if !optional.is_empty() {
-        w.line(&format!(
-            "let mut __header = [0u8; {}];",
-            optional.len().div_ceil(8)
-        ));
-        for (bit, field) in optional.iter().enumerate() {
-            if let Some(target) = by_id.get(&field.id) {
-                let value = format!("__value.{}", target.name);
-                let same_type = target.ty == field.ty;
-                let present = if target.lazy && same_type {
-                    format!(
-                        "match &{value} {{ LazyView::Raw {{ buf, .. }} => !buf.is_empty(), LazyView::Owned(v) => v.is_some() }}"
-                    )
-                } else if target.lazy {
-                    continue;
-                } else if matches!(target.ty, ResolvedTypeRef::Optional(_)) {
-                    format!("{value}.is_some()")
-                } else {
-                    "true".to_owned()
                 };
-                w.line(&format!(
-                    "if {present} {{ __header[{}] |= 1 << {}; }}",
-                    bit / 8,
-                    bit % 8
-                ));
-            }
-        }
-        w.line("write_fixed_bytes(__buf, &__header);");
+                if opt { g.sc("if !buf.is_empty() {", raw); } else { raw(g); }
+            });
+            g.sc("LazyView::Owned(__owned) => {", |g| emit_owned("__owned", g));
+        });
     }
-    for (index, field) in source.iter().enumerate() {
-        let mode = tail.filter(|_| index + 1 == source.len());
-        if let Some(mode) = mode {
-            emit_versioned_tail_write(&field.ty, by_id.get(&field.id).copied(), mode, w);
-            continue;
-        }
-        let source_optional = matches!(&field.ty, ResolvedTypeRef::Optional(_));
-        let source_ty = match &field.ty {
-            ResolvedTypeRef::Optional(inner) => inner.as_ref(),
-            ty => ty,
-        };
-        let default = |w: &mut CodeWriter| {
-            if !source_optional {
-                emit_vn_default_write(source_ty, schema, w);
-            }
-        };
-        let Some(dst) = by_id.get(&field.id) else {
-            default(w);
-            continue;
-        };
-        if dst.lazy {
-            if dst.ty == field.ty {
-                emit_lazy_encode(&dst.name, &dst.ty, schema, w);
-            } else {
-                default(w);
-            }
-            continue;
-        }
-        let (target_ty, target_optional) = match &dst.ty {
-            ResolvedTypeRef::Optional(inner) => (inner.as_ref(), true),
-            ty => (ty, false),
-        };
-        let accessor = format!("__value.{}", dst.name);
-        if target_optional {
-            w.line(&format!("if let Some(__item) = &{accessor} {{"));
-            w.indent();
-        }
-        let value = if target_optional { "__item" } else { &accessor };
-        let accessor = if target_optional {
-            deref_if_copy(target_ty, value)
-        } else {
-            value.into()
-        };
-        emit_vn_cast_value(schema, source_ty, target_ty, &accessor, target_optional, w);
-        if target_optional {
-            w.dedent();
-            if !source_optional {
-                w.line("} else {");
-                w.indent();
-                default(w);
-                w.dedent();
-            }
-            w.line("}");
-        }
-    }
-}
 
-fn emit_tail_write_value(
-    source: &ResolvedTypeRef,
-    target: &ResolvedTypeRef,
-    kind: Tail,
-    value: &str,
-    w: &mut CodeWriter,
-) {
-    if let Tail::Strings(Some(n)) = kind
-        && let ResolvedTypeRef::Map(_, _) = tail_value_type(target)
-    {
-        w.line(&format!("let __items: [&str; {n}] = std::array::from_fn(|index| {value}.get(&(index as i32)).copied().unwrap_or_default());"));
-        tail::write(source, kind, "__items", w);
-    } else {
-        tail::write(source, kind, value, w);
-    }
-}
-
-fn emit_vn_cast_value(
-    schema: &ResolvedSchema,
-    from: &ResolvedTypeRef,
-    to: &ResolvedTypeRef,
-    accessor: &str,
-    is_ref: bool,
-    w: &mut CodeWriter,
-) {
-    use ResolvedTypeRef::*;
-    match (from, to) {
-        (Scalar(f), Scalar(t)) if is_primitive(&f.name) && is_primitive(&t.name) => {
-            let f_norm = normalize_type(&f.name);
-            let t_norm = normalize_type(&t.name);
-            if f_norm == t_norm || f_norm == "string" || t_norm == "string" {
-                emit_write_expr(from, accessor, Some(schema), is_ref, w);
-            } else {
-                let f_info = type_info(from);
-                w.line(&format!(
-                    "{}(__buf, {accessor} as {});",
-                    f_info.write_fn, f_info.rust_type
-                ));
+    fn emit_vn_cast_value(&mut self, from: &ResolvedTypeRef, to: &ResolvedTypeRef, acc: &str, is_ref: bool) {
+        use ResolvedTypeRef::*;
+        match (from, to) {
+            (Scalar(f), Scalar(t)) if is_primitive(&f.name) && is_primitive(&t.name) => {
+                let (fn_, tn) = (normalize_type(&f.name), normalize_type(&t.name));
+                if fn_ == tn || fn_ == "string" || tn == "string" {
+                    self.emit_write_expr(from, acc, true, is_ref);
+                } else {
+                    let fi = type_info(from);
+                    ln!(self, "{}(__buf, {acc} as {});", fi.write_fn, fi.rust_type);
+                }
             }
-        }
-
-        (Enum(f_id, f_width), Enum(..)) => {
-            let (rust_int, _, write_prim) = width_prim_names(*f_width);
-            let max = schema
-                .enums
-                .enums
-                .get(f_id)
-                .and_then(|e| e.variants.iter().map(|v| v.wire_value).max())
-                .unwrap_or(0);
-            w.line(&format!(
-                "{{ let __disc = {accessor} as u32; \
-                 {write_prim}(__buf, if __disc <= {max} {{ __disc as {rust_int} }} else {{ 0{rust_int} }}); }}"
-            ));
-        }
-
-        (
-            VFloat {
-                min: f_min,
-                step: f_step,
-                backing: f_backing,
-                ..
+            (Enum(id, width), Enum(..)) => self.emit_enum_write(id, *width, acc, true),
+            (FixedString(fn_), FixedString(tn)) => ln!(
+                self,
+                "{{ let mut __tmp = [0u8; {fn_}]; __tmp[..{0}].copy_from_slice(&{acc}[..{0}]); write_fixed_bytes::<{fn_}>(__buf, &__tmp); }}",
+                (*fn_).min(*tn)
+            ),
+            (FixedArray(elem, fn_), Map(..)) => {
+                self.sc(format_args!("for __i in 0i32..{fn_}i32 {{\n    if let Some(__v) = {acc}.get(&__i) {{"), |g| {
+                    g.indent();
+                    g.emit_write_expr(elem, &deref_if_copy(elem, "__v"), false, true);
+                    g.dedent();
+                    g.line("} else {");
+                    g.indent();
+                    g.emit_vn_default_write(elem);
+                    g.dedent();
+                    g.line("}");
+                })
+            }
+            (FixedArray(elem, fn_), FixedArray(_, tn)) => {
+                let sl = if fn_ <= tn { format!("{acc}[..{fn_}]") } else { acc.into() };
+                self.sc(format_args!("for __item in {sl}.iter() {{"), |g| {
+                    g.emit_write_expr(elem, &deref_if_copy(elem, "__item"), false, true)
+                });
+                if fn_ > tn {
+                    self.sc(format_args!("for _ in {tn}..{fn_} {{"), |g| g.emit_vn_default_write(elem));
+                }
+            }
+            (FixedDeltaArray(elem, fn_), FixedDeltaArray(_, tn)) => {
+                if fn_ <= tn {
+                    ln!(self, "write_fixed_delta_array(__buf, &{acc}[..{fn_}]);");
+                } else {
+                    let info = type_info(elem);
+                    ln!(
+                        self,
+                        "{{ let mut __tmp: [{}; {fn_}] = [{}; {fn_}]; __tmp[..{tn}].copy_from_slice(&{acc}[..]); write_fixed_delta_array(__buf, &__tmp[..]); }}",
+                        info.rust_type,
+                        info.default_expr
+                    );
+                }
+            }
+            (FixedMap(fk, fv, fn_), FixedMap(..)) => {
+                self.sc(format_args!("for __i in 0usize..{fn_} {{\n    if let Some((__k, __v)) = {acc}.inner.get(__i) {{"), |g| {
+                    g.indent();
+                    g.emit_write_expr(fk, &deref_if_copy(fk, "__k"), false, true);
+                    g.emit_write_expr(fv, &deref_if_copy(fv, "__v"), false, true);
+                    g.dedent();
+                    g.line("} else {");
+                    g.indent();
+                    g.emit_vn_default_write(fk);
+                    g.emit_vn_default_write(fv);
+                    g.dedent();
+                    g.line("}");
+                })
+            }
+            (Bitset(_, width), Scalar(_)) => match *width {
+                0 => {}
+                1 | 2 | 4 => {
+                    let (rt, _, wf) = width_prim_names(*width as u8);
+                    ln!(self, "{wf}(__buf, {acc} as {rt});");
+                }
+                n => {
+                    let wb = n.min(16).next_power_of_two();
+                    ln!(
+                        self,
+                        "{{ let packed = ({acc} as u{1}).to_le_bytes(); let mut flags = [0u8; {n}]; flags[..{0}].copy_from_slice(&packed[..{0}]); write_fixed_bytes(__buf, &flags); }}",
+                        n.min(wb),
+                        wb * 8
+                    );
+                }
             },
-            VFloat { .. },
-        ) => {
-            w.line(&format!(
-                "{wfn}(__buf, (({accessor} as f64 - {f_min}f64) / {f_step}f64).round() as {ri});",
-                wfn = f_backing.write_fn(),
-                ri = f_backing.rust_int_type(),
-            ));
-        }
-
-        (FixedString(f_n), FixedString(t_n)) => {
-            let copy_n = (*f_n).min(*t_n);
-            w.line(&format!(
-                "{{ let mut __tmp = [0u8; {f_n}]; \
-                 __tmp[..{copy_n}].copy_from_slice(&{accessor}[..{copy_n}]); \
-                 write_fixed_bytes::<{f_n}>(__buf, &__tmp); }}"
-            ));
-        }
-
-        (FixedArray(elem_ty, f_n), Map(_, _)) => {
-            w.line("{");
-            w.indent();
-            w.line("let mut __written = 0usize;");
-            w.line(&format!("for (_, __v) in {accessor}.iter().take({f_n}) {{"));
-            w.indent();
-            emit_write_expr(elem_ty, &deref_if_copy(elem_ty, "__v"), None, true, w);
-            w.line("__written += 1;");
-            w.dedent();
-            w.line("}");
-            w.line(&format!("for _ in __written..{f_n} {{"));
-            w.indent();
-            emit_vn_default_write(elem_ty, schema, w);
-            w.dedent();
-            w.line("}");
-            w.dedent();
-            w.line("}");
-        }
-
-        (FixedArray(elem_ty, f_n), FixedArray(_, t_n)) => {
-            if f_n <= t_n {
-                w.line(&format!("for __item in {accessor}[..{f_n}].iter() {{"));
-                w.indent();
-                emit_write_expr(elem_ty, &deref_if_copy(elem_ty, "__item"), None, true, w);
-                w.dedent();
-                w.line("}");
-            } else {
-                w.line(&format!("for __item in {accessor}.iter() {{"));
-                w.indent();
-                emit_write_expr(elem_ty, &deref_if_copy(elem_ty, "__item"), None, true, w);
-                w.dedent();
-                w.line("}");
-                w.line(&format!("for _ in {t_n}..{f_n} {{"));
-                w.indent();
-                emit_vn_default_write(elem_ty, schema, w);
-                w.dedent();
-                w.line("}");
+            (Scalar(f), Bitset(_, width)) if is_primitive(&f.name) => match *width {
+                1 => ln!(self, "write_u8(__buf, {acc}.0[0]);"),
+                2 => ln!(self, "write_u16(__buf, u16::from_le_bytes([{acc}.0[0], {acc}.0[1]]));"),
+                _ => ln!(self, "write_u32(__buf, u32::from_le_bytes([{acc}.0[0], {acc}.0[1], {acc}.0[2], {acc}.0[3]]));"),
+            },
+            (f, Optional(ti)) => self.sc(format_args!("match &{acc} {{"), |g| {
+                g.sc("Some(__val) => {", |g| g.emit_vn_cast_value(f, ti, &deref_if_copy(ti, "__val"), true));
+                g.sc("None => {", |g| g.emit_vn_default_write(f));
+            }),
+            (Boxed(fi), Boxed(ti)) => {
+                let (a, sr) = unwrap_boxed(ti, acc, is_ref);
+                self.emit_vn_cast_value(fi, ti, &a, sr);
             }
-        }
-
-        (FixedDeltaArray(elem_ty, f_n), FixedDeltaArray(_, t_n)) => {
-            if f_n <= t_n {
-                w.line(&format!(
-                    "write_fixed_delta_array(__buf, &{accessor}[..{f_n}]);"
-                ));
-            } else {
-                let elem_rust = type_info(elem_ty).rust_type;
-                let elem_default = type_info(elem_ty).default_expr;
-                w.line("{");
-                w.indent();
-                w.line(&format!(
-                    "let mut __tmp: [{elem_rust}; {f_n}] = [{elem_default}; {f_n}];"
-                ));
-                w.line(&format!("__tmp[..{t_n}].copy_from_slice(&{accessor}[..]);"));
-                w.line("write_fixed_delta_array(__buf, &__tmp[..]);");
-                w.dedent();
-                w.line("}");
+            (f, Boxed(ti)) => {
+                let (a, sr) = unwrap_boxed(ti, acc, is_ref);
+                self.emit_vn_cast_value(f, ti, &a, sr);
             }
+            (Boxed(fi), t) => self.emit_vn_cast_value(fi, t, acc, is_ref),
+            _ => self.emit_write_expr(from, acc, true, is_ref),
         }
-
-        (Array(_), DeltaArray(_)) => {
-            emit_write_expr(from, accessor, Some(schema), is_ref, w);
-        }
-
-        (DeltaArray(_), Array(_)) => {
-            w.line(&format!("write_delta_array(__buf, {accessor}.as_slice());"));
-        }
-
-        (FixedMap(fk, fv, f_n), FixedMap(_, _, _)) => {
-            w.line(&format!("for __i in 0usize..{f_n} {{"));
-            w.indent();
-            w.line(&format!(
-                "if let Some((__k, __v)) = {accessor}.inner.get(__i) {{"
-            ));
-            w.indent();
-            emit_write_expr(fk, &deref_if_copy(fk, "__k"), None, true, w);
-            emit_write_expr(fv, &deref_if_copy(fv, "__v"), None, true, w);
-            w.dedent();
-            w.line("} else {");
-            w.indent();
-            emit_vn_default_write(fk, schema, w);
-            emit_vn_default_write(fv, schema, w);
-            w.dedent();
-            w.line("}");
-            w.dedent();
-            w.line("}");
-        }
-
-        (Bitset(_, width), Scalar(_)) => match width {
-            0 => {}
-            1 => w.line(&format!("write_u8(__buf, {accessor} as u8);")),
-            2 => w.line(&format!("write_u16(__buf, {accessor} as u16);")),
-            4 => w.line(&format!("write_u32(__buf, {accessor} as u32);")),
-            n => {
-                let width = (*n).min(16).next_power_of_two();
-                let copy = (*n).min(width);
-                let bits = width * 8;
-                w.line(&format!("{{ let packed = ({accessor} as u{bits}).to_le_bytes(); \
-                                 let mut flags = [0u8; {n}]; flags[..{copy}].copy_from_slice(&packed[..{copy}]); \
-                                 write_fixed_bytes(__buf, &flags); }}"));
-            }
-        },
-
-        (Scalar(f), Bitset(_, width)) if is_primitive(&f.name) => match width {
-            1 => w.line(&format!("write_u8(__buf, {accessor}.0[0]);")),
-            2 => w.line(&format!(
-                "write_u16(__buf, u16::from_le_bytes([{accessor}.0[0], {accessor}.0[1]]));"
-            )),
-            _ => w.line(&format!(
-                "write_u32(__buf, u32::from_le_bytes(\
-                     [{accessor}.0[0], {accessor}.0[1], {accessor}.0[2], {accessor}.0[3]]));"
-            )),
-        },
-
-        (from_ty, Optional(t_inner)) => {
-            w.line(&format!("match &{accessor} {{"));
-            w.indent();
-            w.line("Some(__val) => {");
-            w.indent();
-            emit_vn_cast_value(
-                schema,
-                from_ty,
-                t_inner,
-                &deref_if_copy(t_inner, "__val"),
-                true,
-                w,
-            );
-            w.dedent();
-            w.line("}");
-            w.line("None => {");
-            w.indent();
-            emit_vn_default_write(from_ty, schema, w);
-            w.dedent();
-            w.line("}");
-            w.dedent();
-            w.line("}");
-        }
-
-        (Boxed(f_inner), Boxed(t_inner)) => {
-            // unwrap via auto-deref like emit_write_expr's Boxed arm, not manual &**
-            let boxed_ref = if is_ref {
-                accessor.to_string()
-            } else {
-                format!("&{accessor}")
-            };
-            let derefed = deref_if_copy(t_inner, &boxed_ref);
-            let now_a_value = derefed != boxed_ref;
-            emit_vn_cast_value(schema, f_inner, t_inner, &derefed, !now_a_value, w);
-        }
-
-        (from_ty, Boxed(t_inner)) if !matches!(from_ty, Boxed(_)) => {
-            let boxed_ref = if is_ref {
-                accessor.to_string()
-            } else {
-                format!("&{accessor}")
-            };
-            let derefed = deref_if_copy(t_inner, &boxed_ref);
-            let now_a_value = derefed != boxed_ref;
-            emit_vn_cast_value(schema, from_ty, t_inner, &derefed, !now_a_value, w);
-        }
-
-        (Boxed(f_inner), to_ty) if !matches!(to_ty, Boxed(_)) => {
-            emit_vn_cast_value(schema, f_inner, to_ty, accessor, is_ref, w);
-        }
-
-        _ => emit_write_expr(from, accessor, Some(schema), is_ref, w),
     }
-}
 
-fn emit_vn_default_write(ty: &ResolvedTypeRef, schema: &ResolvedSchema, w: &mut CodeWriter) {
-    let info = type_info(ty);
-    match ty {
-        ResolvedTypeRef::Scalar(id) if is_primitive(&id.name) => {
-            w.line(&format!("{}(__buf, {});", info.write_fn, info.default_expr));
-        }
-        ResolvedTypeRef::Scalar(id) => {
-            w.line("{");
-            w.indent();
-            if let Some(historical_struct) = schema.types.types.get(id) {
-                let historical_opts_count = historical_struct
-                    .fields
-                    .iter()
-                    .filter(|f| matches!(f.ty, ResolvedTypeRef::Optional(_)))
-                    .count();
-                let header_bytes = historical_opts_count.div_ceil(8);
-                if header_bytes > 0 {
-                    w.line(&format!(
-                        "write_fixed_bytes(__buf, &[0u8; {header_bytes}]);"
-                    ));
+    fn emit_vn_default_write(&mut self, ty: &ResolvedTypeRef) {
+        use ResolvedTypeRef::*;
+        let info = type_info(ty);
+        match ty {
+            Scalar(id) if is_primitive(&id.name) => ln!(self, "{}(__buf, {});", info.write_fn, info.default_expr),
+            Scalar(id) => self.sc("{", |g| {
+                if let Some(h) = g.schema.types.types.get(id) {
+                    let hb = optional_count(h.fields.iter().map(|f| &f.ty)).div_ceil(8);
+                    if hb > 0 {
+                        ln!(g, "write_fixed_bytes(__buf, &[0u8; {hb}]);");
+                    }
+                    for f in &h.fields {
+                        if !matches!(f.ty, Optional(_)) {
+                            g.emit_vn_default_write(&f.ty);
+                        }
+                    }
+                } else {
+                    ln!(g, "write_{}(__buf, &{}::default());", record_codec_name(id), id.name);
                 }
+            }),
+            Enum(_, width) => {
+                let (rt, _, wf) = width_prim_names(*width);
+                ln!(self, "{wf}(__buf, 0{rt});");
+            }
+            Union(id) => {
+                let (rt, _, wf) = width_prim_names(self.schema.unions.unions.get(id).map_or(1, ResolvedUnion::discriminant_width));
+                ln!(self, "{wf}(__buf, 0{rt});\nwrite_varint32(__buf, 0u32);");
+            }
+            Bitset(id, _) => ln!(self, "write_{}(__buf, &{}::default());", record_codec_name(id), id.name),
+            Array(_) | Map(..) => self.line("write_array_len(__buf, 0);"),
+            DeltaArray(_) => self.line("write_varint32(__buf, 0u32);"),
+            FixedArray(_, 0) | FixedMap(_, _, 0) | Optional(_) => {}
+            FixedArray(i, n) => self.sc(format_args!("for _ in 0..{n} {{"), |g| g.emit_vn_default_write(i)),
+            FixedDeltaArray(i, n) => ln!(self, "write_fixed_delta_array(__buf, &[{}::default(); {n}][..]);", type_info(i).rust_type),
+            FixedString(n) => ln!(self, "write_fixed_bytes::<{n}>(__buf, &[0u8; {n}]);"),
+            FixedMap(k, v, n) => self.sc(format_args!("for _ in 0..{n} {{"), |g| {
+                g.emit_vn_default_write(k);
+                g.emit_vn_default_write(v);
+            }),
+            Tuple(els) => {
+                for e in els {
+                    self.emit_vn_default_write(e);
+                }
+            }
+            VFloat { backing, .. } => ln!(self, "{}(__buf, 0{});", backing.write_fn(), backing.rust_int_type()),
+            Boxed(i) | Constrained { inner: i, .. } => self.emit_vn_default_write(i),
+            Interned(_) => self.line("write_varint64(__buf, __interner.intern(\"\") as u64);"),
+            ImportedSchema { alias, root_name, .. } => {
+                ln!(self, "{}(__buf, &{}::{root_name}::default());", info.write_fn, alias.to_snake_case())
+            }
+        }
+    }
 
-                for field in &historical_struct.fields {
-                    if !matches!(field.ty, ResolvedTypeRef::Optional(_)) {
-                        emit_vn_default_write(&field.ty, schema, w);
+    fn emit_type_size_hints(&mut self) {
+        for (name, _, r) in sorted_latest(&self.schema.types.types) {
+            let lt = lt_tag(self.ctx.borrows_input(&name));
+            let val = if r.fields.is_empty() { "_value" } else { "__value" };
+            self.sc(format_args!("#[allow(dead_code)]\nfn size_hint_{}{lt}({val}: &{name}{lt}) -> usize {{", name.to_snake_case()), |g| {
+                g.emit_size_fields(r.fields.iter().map(|f| MappedField { source_ty: &f.ty, target: Some(f) }));
+            });
+            self.blank();
+        }
+    }
+
+    fn emit_union_size_hints(&mut self) {
+        let latest_map = latest_by_name(&self.schema.unions.unions);
+        for (id, r) in sorted_by_id(&self.schema.unions.unions) {
+            let (name, (_, latest)) = (&id.name, latest_map[&id.name]);
+            let (width, lt) = (r.discriminant_width(), lt_tag(self.ctx.borrows_input(name)));
+            let max_val = width_max_value(width);
+            self.sc(
+                format_args!(
+                    "#[allow(dead_code)]\nfn size_hint_{}{lt}(__value: &{name}{lt}) -> usize {{\n    match __value {{",
+                    record_codec_name(id)
+                ),
+                |g| {
+                    g.indent();
+                    for v in &latest.variants {
+                        if v.discriminant > max_val {
+                            ln!(g, "{name}::{}(_) => 0,", v.name);
+                            continue;
+                        }
+                        g.sc(format_args!("{name}::{}(__p) => {{", v.name), |g| {
+                            match &v.payload {
+                                ResolvedTypeRef::Scalar(pid) if !is_primitive(&pid.name) => {
+                                    ln!(g, "let __plen = size_hint_{}(__p);", pid.name.to_snake_case())
+                                }
+                                p => {
+                                    g.line("let mut size = 0usize;");
+                                    g.emit_size_expr(p, "__p", true);
+                                    g.line("let __plen = size;");
+                                }
+                            }
+                            ln!(g, "{width} + varint_size(__plen) + __plen");
+                        });
+                    }
+                    let unk = format!("{width} + varint_size(data.len()) + data.len()");
+                    if width < latest.discriminant_width() {
+                        ln!(g, "{name}::Unknown {{ discriminant, data }} => if *discriminant > {max_val} {{ 0 }} else {{ {unk} }},");
+                    } else {
+                        ln!(g, "{name}::Unknown {{ data, .. }} => {unk},");
+                    }
+                    g.dedent();
+                    g.line("}");
+                },
+            );
+            self.blank();
+        }
+    }
+
+    fn emit_size_expr(&mut self, ty: &ResolvedTypeRef, acc: &str, is_ref: bool) {
+        use ResolvedTypeRef::*;
+        let info = type_info(ty);
+        match ty {
+            Scalar(_) | VFloat { .. } => ln!(self, "size += {};", info.size_expr(is_ref, acc)),
+            Enum(_, width) => ln!(self, "size += {width};"),
+            Bitset(_, width) | FixedString(width) => ln!(self, "size += {width};"),
+            Union(id) => ln!(self, "size += size_hint_{}({});", record_codec_name(id), ref_arg(acc, is_ref)),
+            Array(i) => {
+                if matches!(i.as_ref(), Scalar(id) if is_bulk_castable_scalar(&id.name))
+                    && let WireSize::Fixed(es) = type_info(i).wire_size
+                {
+                    ln!(self, "size += varint_size({acc}.len()) + {};", fmt_scaled_len(acc, es));
+                    return;
+                }
+                ln!(self, "size += varint_size({acc}.len());");
+                self.sc(format_args!("for __item in {acc}.iter() {{"), |g| g.emit_size_expr(i, "__item", true));
+            }
+            FixedArray(_, 0) => {}
+            FixedArray(i, n) => match type_info(i).wire_size {
+                WireSize::Fixed(es) => {
+                    if *n * es > 0 {
+                        ln!(self, "size += {};", n * es);
                     }
                 }
-            } else {
-                w.line(&format!(
-                    "write_{}(__buf, &{}::default());",
-                    record_codec_name(id),
-                    id.name
-                ));
-            }
-            w.dedent();
-            w.line("}");
-        }
-        ResolvedTypeRef::Enum(_, width) => {
-            let (rust_int, _, write_prim) = width_prim_names(*width);
-            w.line(&format!("{write_prim}(__buf, 0{rust_int});"));
-        }
-        ResolvedTypeRef::Union(id) => {
-            // 0 always fits any width, so no overflow check needed here
-            let width = schema
-                .unions
-                .unions
-                .get(id)
-                .map(|u| u.discriminant_width())
-                .unwrap_or(1);
-            let (rust_int, _, write_prim) = width_prim_names(width);
-            w.line(&format!("{write_prim}(__buf, 0{rust_int});"));
-            w.line("write_varint32(__buf, 0u32);");
-        }
-        ResolvedTypeRef::Bitset(id, _) => {
-            w.line(&format!(
-                "write_{}_v{}(__buf, &{}::default());",
-                id.name.to_snake_case(),
-                id.version,
-                id.name
-            ));
-        }
-        ResolvedTypeRef::Array(_) => {
-            w.line("write_array_len(__buf, 0);");
-        }
-        ResolvedTypeRef::DeltaArray(_) => {
-            w.line("write_varint32(__buf, 0u32);");
-        }
-        ResolvedTypeRef::FixedArray(inner, n) => {
-            if *n > 0 {
-                w.line(&format!("for _ in 0..{n} {{"));
-                w.indent();
-                emit_vn_default_write(inner, schema, w);
-                w.dedent();
-                w.line("}");
-            }
-        }
-        ResolvedTypeRef::FixedDeltaArray(inner, n) => {
-            let inner_rust = type_info(inner).rust_type;
-            let inner_default = type_info(inner).default_expr;
-            w.line(&format!(
-                "write_fixed_delta_array(__buf, &[{inner_rust}::default(); {n}][..]);"
-            ));
-            let _ = inner_default;
-        }
-        ResolvedTypeRef::FixedString(n) => {
-            w.line(&format!("write_fixed_bytes::<{n}>(__buf, &[0u8; {n}]);"));
-        }
-        ResolvedTypeRef::Map(_, _) => {
-            w.line("write_array_len(__buf, 0);");
-        }
-        ResolvedTypeRef::FixedMap(k, v, n) => {
-            if *n > 0 {
-                w.line(&format!("for _ in 0..{n} {{"));
-                w.indent();
-                emit_vn_default_write(k, schema, w);
-                emit_vn_default_write(v, schema, w);
-                w.dedent();
-                w.line("}");
-            }
-        }
-        ResolvedTypeRef::Tuple(elements) => {
-            for elem in elements {
-                emit_vn_default_write(elem, schema, w);
-            }
-        }
-        ResolvedTypeRef::VFloat { backing, .. } => {
-            w.line(&format!(
-                "{}(__buf, 0{});",
-                backing.write_fn(),
-                backing.rust_int_type()
-            ));
-        }
-        ResolvedTypeRef::Optional(_) => {}
-        ResolvedTypeRef::Boxed(inner) => {
-            // box<T>'s wire default is just T's default
-            emit_vn_default_write(inner, schema, w);
-        }
-        ResolvedTypeRef::Constrained { inner, .. } => emit_vn_default_write(inner, schema, w),
-        // old-version reader expects a table index here, filler must go through the interner
-        ResolvedTypeRef::Interned(_) => {
-            w.line("write_varint64(__buf, __interner.intern(\"\") as u64);");
-        }
-        ResolvedTypeRef::ImportedSchema { .. } => {
-            w.line(&format!(
-                "{}(__buf, &{}::default());",
-                info.write_fn, info.rust_type
-            ));
-        }
-    }
-}
-
-fn emit_type_size_hints(schema: &ResolvedSchema, w: &mut CodeWriter) {
-    let latest = latest_by_name(&schema.types.types);
-    let mut names: Vec<&String> = latest.keys().collect();
-    names.sort();
-    for name in names {
-        let (_, resolved) = latest[name];
-        let lt = if is_infected(name) { "<'buf>" } else { "" };
-        w.line("#[allow(dead_code)]");
-        w.line(&format!(
-            "fn size_hint_{}{lt}(__value: &{name}{lt}) -> usize {{",
-            name.to_snake_case()
-        ));
-        w.indent();
-        if resolved.fields.is_empty() {
-            w.line("0usize");
-        } else {
-            w.line("let mut size = 0usize;");
-            emit_optional_header_size(&resolved.fields, w);
-            emit_fields_size_loop(&resolved.fields, w, schema);
-            w.line("size");
-        }
-        w.dedent();
-        w.line("}");
-        w.blank();
-    }
-}
-
-// mirrors emit_union_writers: one size hint per resolved union version.
-fn emit_union_size_hints(schema: &ResolvedSchema, w: &mut CodeWriter) {
-    let latest_by_name = latest_by_name(&schema.unions.unions);
-
-    let mut entries: Vec<(&TypeId, &ResolvedUnion)> = schema.unions.unions.iter().collect();
-    entries
-        .sort_by(|(a, _), (b, _)| (a.name.as_str(), a.version).cmp(&(b.name.as_str(), b.version)));
-
-    for (id, resolved) in entries {
-        let name = &id.name;
-        let (_, latest) = latest_by_name[name];
-        let width = resolved.discriminant_width();
-        let max_value = width_max_value(width);
-        let lt = if is_infected(name) { "<'buf>" } else { "" };
-        let fn_name = format!("size_hint_{}_v{}", name.to_snake_case(), id.version);
-        w.line("#[allow(dead_code)]");
-        w.line(&format!(
-            "fn {fn_name}{lt}(__value: &{name}{lt}) -> usize {{"
-        ));
-        w.indent();
-        w.line("match __value {");
-        w.indent();
-        for variant in &latest.variants {
-            if variant.discriminant > max_value {
-                w.line(&format!("{name}::{}(_) => 0,", variant.name));
-                continue;
-            }
-            w.line(&format!("{name}::{}(__p) => {{", variant.name));
-            w.indent();
-            match &variant.payload {
-                ResolvedTypeRef::Scalar(pid) if !is_primitive(&pid.name) => {
-                    let size_fn = format!("size_hint_{}", pid.name.to_snake_case());
-                    w.line(&format!("let __plen = {size_fn}(__p);"));
-                }
-                _ => {
-                    w.line("let mut size = 0usize;");
-                    emit_size_expr(&variant.payload, "__p", true, w, schema);
-                    w.line("let __plen = size;");
-                }
-            }
-            w.line(&format!("{width} + varint_size(__plen) + __plen"));
-            w.dedent();
-            w.line("}");
-        }
-        // same overflow-guard condition as emit_union_writers.
-        let unknown_size = format!("{width} + varint_size(data.len()) + data.len()");
-        let unknown_arm = if width < latest.discriminant_width() {
-            format!(
-                "{name}::Unknown {{ discriminant, data }} => if *discriminant > {max_value} {{ 0 }} else {{ {unknown_size} }},"
-            )
-        } else {
-            format!("{name}::Unknown {{ data, .. }} => {unknown_size},")
-        };
-        w.line(&unknown_arm);
-        w.dedent();
-        w.line("}");
-        w.dedent();
-        w.line("}");
-        w.blank();
-    }
-}
-
-fn emit_optional_header_size(fields: &[FieldIR], w: &mut CodeWriter) {
-    let n = fields
-        .iter()
-        .filter(|f| matches!(f.ty, ResolvedTypeRef::Optional(_)))
-        .count();
-    if n > 0 {
-        w.line(&format!("size += {};", n.div_ceil(8)));
-    }
-}
-
-fn emit_fields_size_loop(fields: &[FieldIR], w: &mut CodeWriter, schema: &ResolvedSchema) {
-    for field in fields {
-        if field.lazy {
-            emit_lazy_size(&field.name, &field.ty, schema, w);
-            continue;
-        }
-        let accessor = format!("__value.{}", field.name);
-        match &field.ty {
-            ResolvedTypeRef::Optional(inner) => {
-                w.line(&format!("if let Some(__val) = &{accessor} {{"));
-                w.indent();
-                emit_size_expr(inner, "__val", true, w, schema);
-                w.dedent();
-                w.line("}");
-            }
-            _ => emit_size_expr(&field.ty, &accessor, false, w, schema),
-        }
-    }
-}
-
-fn emit_size_expr(
-    ty: &ResolvedTypeRef,
-    accessor: &str,
-    is_ref: bool,
-    w: &mut CodeWriter,
-    schema: &ResolvedSchema,
-) {
-    let info = type_info(ty);
-    match ty {
-        ResolvedTypeRef::Scalar(_) => {
-            w.line(&format!("size += {};", info.size_expr(is_ref, accessor)));
-        }
-        ResolvedTypeRef::Enum(_, width) => {
-            w.line(&format!("size += {width};"));
-        }
-        ResolvedTypeRef::Union(id) => {
-            // info.size_expr's generic rust_type-derived fallback doesn't know
-            // about the per-version function-name suffix (see type_info's
-            // Union arm), so compute the call directly here instead
-            let borrow_symbol = if is_ref { "" } else { "&" };
-            w.line(&format!(
-                "size += size_hint_{}_v{}({borrow_symbol}{accessor});",
-                id.name.to_snake_case(),
-                id.version
-            ));
-        }
-        ResolvedTypeRef::Bitset(id, _) => {
-            let width = schema
-                .bitsets
-                .bitsets
-                .get(id)
-                .map_or(1, ResolvedBitset::byte_width);
-            w.line(&format!("size += {width};"));
-        }
-        ResolvedTypeRef::Array(inner) => {
-            if let ResolvedTypeRef::Scalar(id) = inner.as_ref()
-                && is_bulk_castable_scalar(&id.name)
-                && let WireSize::Fixed(elem_size) = type_info(inner).wire_size
-            {
-                let bytes = if elem_size == 1 {
-                    format!("{accessor}.len()")
-                } else {
-                    format!("{accessor}.len() * {elem_size}")
-                };
-                w.line(&format!("size += varint_size({accessor}.len()) + {bytes};"));
-                return;
-            }
-            w.line(&format!("size += varint_size({accessor}.len());"));
-            w.line(&format!("for __item in {accessor}.iter() {{"));
-            w.indent();
-            emit_size_expr(inner, "__item", true, w, schema);
-            w.dedent();
-            w.line("}");
-        }
-        ResolvedTypeRef::FixedArray(inner, n) => {
-            let inner_info = type_info(inner);
-            if let WireSize::Fixed(elem_size) = inner_info.wire_size {
-                if *n > 0 {
-                    let size_str = if *n == 1 {
-                        format!("size += {elem_size};")
-                    } else if elem_size == 1 {
-                        format!("size += {n};")
-                    } else {
-                        format!("size += {n} * {elem_size};")
-                    };
-                    w.line(&size_str);
-                }
-            } else if *n > 0 {
-                w.line(&format!("for __item in {accessor}.iter() {{"));
-                w.indent();
-                emit_size_expr(inner, "__item", true, w, schema);
-                w.dedent();
-                w.line("}");
-            }
-        }
-        ResolvedTypeRef::DeltaArray(_) => {
-            w.line(&format!(
-                "size += delta_array_size_hint({accessor}.as_slice());"
-            ));
-        }
-        ResolvedTypeRef::FixedDeltaArray(_, _) => {
-            w.line(&format!(
-                "size += fixed_delta_array_size_hint(&{accessor}[..]);"
-            ));
-        }
-        ResolvedTypeRef::FixedString(n) => {
-            w.line(&format!("size += {n};"));
-        }
-        ResolvedTypeRef::Map(k_ty, v_ty) => {
-            // fixed-size side folds into len() * size, only iterate the varying side(s)
-            let k_wire = type_info(k_ty).wire_size;
-            let v_wire = type_info(v_ty).wire_size;
-            match (k_wire, v_wire) {
-                (WireSize::Fixed(ks), WireSize::Fixed(vs)) => {
-                    w.line(&format!("size += {accessor}.len() * ({ks} + {vs});"));
-                }
+                WireSize::Variable => self.sc(format_args!("for __item in {acc}.iter() {{"), |g| g.emit_size_expr(i, "__item", true)),
+            },
+            DeltaArray(_) => ln!(self, "size += delta_array_size_hint({acc}.as_slice());"),
+            FixedDeltaArray(..) => ln!(self, "size += fixed_delta_array_size_hint(&{acc}[..]);"),
+            Map(k, v) => match (type_info(k).wire_size, type_info(v).wire_size) {
+                (WireSize::Fixed(ks), WireSize::Fixed(vs)) => ln!(self, "size += {};", fmt_scaled_len(acc, ks + vs)),
                 (WireSize::Fixed(ks), WireSize::Variable) => {
-                    let bytes = if ks == 1 {
-                        format!("{accessor}.len()")
-                    } else {
-                        format!("{accessor}.len() * {ks}")
-                    };
-                    w.line(&format!("size += {bytes};"));
-                    w.line(&format!("for __v in {accessor}.values() {{"));
-                    w.indent();
-                    emit_size_expr(v_ty, "__v", true, w, schema);
-                    w.dedent();
-                    w.line("}");
+                    ln!(self, "size += {};", fmt_scaled_len(acc, ks));
+                    self.sc(format_args!("for __v in {acc}.values() {{"), |g| g.emit_size_expr(v, "__v", true));
                 }
                 (WireSize::Variable, WireSize::Fixed(vs)) => {
-                    let bytes = if vs == 1 {
-                        format!("{accessor}.len()")
-                    } else {
-                        format!("{accessor}.len() * {vs}")
-                    };
-                    w.line(&format!("size += {bytes};"));
-                    w.line(&format!("for __k in {accessor}.keys() {{"));
-                    w.indent();
-                    emit_size_expr(k_ty, "__k", true, w, schema);
-                    w.dedent();
-                    w.line("}");
+                    ln!(self, "size += {};", fmt_scaled_len(acc, vs));
+                    self.sc(format_args!("for __k in {acc}.keys() {{"), |g| g.emit_size_expr(k, "__k", true));
                 }
-                (WireSize::Variable, WireSize::Variable) => {
-                    w.line(&format!("for (__k, __v) in {accessor}.iter() {{"));
-                    w.indent();
-                    emit_size_expr(k_ty, "__k", true, w, schema);
-                    emit_size_expr(v_ty, "__v", true, w, schema);
-                    w.dedent();
-                    w.line("}");
+                (WireSize::Variable, WireSize::Variable) => self.sc(format_args!("for (__k, __v) in {acc}.iter() {{"), |g| {
+                    g.emit_size_expr(k, "__k", true);
+                    g.emit_size_expr(v, "__v", true);
+                }),
+            },
+            FixedMap(k, v, n) => {
+                let (ki, vi) = (type_info(k), type_info(v));
+                match (ki.wire_size, vi.wire_size) {
+                    (WireSize::Fixed(ks), WireSize::Fixed(vs)) => if *n * (ks + vs) > 0 { ln!(self, "size += {};", n * (ks + vs)); },
+                    _ => self.sc(format_args!("for __i in 0..{n} {{\n    let __default: ({}, {}) = Default::default();\n    let (__k, __v) = {acc}.inner.get(__i).unwrap_or(&__default);", ki.rust_type, vi.rust_type), |g| {
+                        g.emit_size_expr(k, "__k", true);
+                        g.emit_size_expr(v, "__v", true);
+                    }),
                 }
             }
-        }
-        ResolvedTypeRef::FixedMap(k_ty, v_ty, n) => {
-            let k_info = type_info(k_ty);
-            let v_info = type_info(v_ty);
-            if let (WireSize::Fixed(ks), WireSize::Fixed(vs)) =
-                (&k_info.wire_size, &v_info.wire_size)
-            {
-                if *n > 0 {
-                    let entry_size = ks + vs;
-                    let size_str = if *n == 1 {
-                        format!("size += {entry_size};")
-                    } else {
-                        format!("size += {n} * ({ks} + {vs});")
-                    };
-                    w.line(&size_str);
+            Tuple(els) => {
+                for (i, e) in els.iter().enumerate() {
+                    self.emit_size_expr(e, &format!("{acc}.{i}"), false);
                 }
-            } else {
-                let k_rust = k_info.rust_type;
-                let v_rust = v_info.rust_type;
-                w.line(&format!("for __i in 0..{n} {{"));
-                w.indent();
-                w.line(&format!(
-                    "let __default: ({k_rust}, {v_rust}) = Default::default();"
-                ));
-                w.line(&format!(
-                    "let (__k, __v) = {accessor}.inner.get(__i).unwrap_or(&__default);"
-                ));
-                emit_size_expr(k_ty, "__k", true, w, schema);
-                emit_size_expr(v_ty, "__v", true, w, schema);
-                w.dedent();
-                w.line("}");
+            }
+            Optional(i) => {
+                self.sc(format_args!("size += 1;\nif let Some(__val) = {acc}.as_ref() {{"), |g| g.emit_size_expr(i, "__val", true))
+            }
+            Boxed(i) => {
+                let (a, sr) = unwrap_boxed(i, acc, is_ref);
+                self.emit_size_expr(i, &a, sr);
+            }
+            Constrained { inner: i, .. } => self.emit_size_expr(i, acc, is_ref),
+            Interned(_) => self.line("size += 10;"),
+            ImportedSchema { alias, version, .. } => {
+                ln!(self, "size += {}::size_hint_v{version}({});", alias.to_snake_case(), ref_arg(acc, is_ref))
             }
         }
-        ResolvedTypeRef::Tuple(elements) => {
-            for (i, elem) in elements.iter().enumerate() {
-                emit_size_expr(elem, &format!("{accessor}.{i}"), false, w, schema);
-            }
+    }
+
+    fn emit_size_hint_vn_fn(&mut self, vl: &'a VersionLineage, lt: &str) {
+        self.sc(format_args!("pub fn size_hint_v{}{lt}(__value: &{}{lt}) -> usize {{", vl.version, self.schema.name_hint), |g| {
+            g.emit_size_fields(g.version_fields(vl).into_iter());
+        });
+    }
+
+    fn emit_size_fields<'b>(&mut self, fields: impl ExactSizeIterator<Item = MappedField<'b>> + Clone) {
+        if fields.len() == 0 {
+            self.line("0usize");
+            return;
         }
-        ResolvedTypeRef::VFloat { .. } => {
-            w.line(&format!("size += {};", info.size_expr(is_ref, accessor)));
-        }
-        ResolvedTypeRef::Optional(inner) => {
-            w.line("size += 1;");
-            w.line(&format!("if let Some(__val) = {accessor}.as_ref() {{"));
-            w.indent();
-            emit_size_expr(inner, "__val", true, w, schema);
-            w.dedent();
-            w.line("}");
-        }
-        ResolvedTypeRef::Boxed(inner) => {
-            // same auto-deref reasoning as emit_write_expr's Boxed arm
-            let boxed_ref = if is_ref {
-                accessor.to_string()
-            } else {
-                format!("&{accessor}")
+        ln!(self, "let mut size = {}usize;", optional_count(fields.clone().map(|f| f.source_ty)).div_ceil(8));
+        for MappedField { source_ty, target } in fields {
+            let (src, optional) = source_ty.split_optional();
+            let Some(dst) = target.filter(|f| !f.lazy || f.ty == *source_ty) else {
+                if !optional {
+                    self.emit_default_size(src);
+                }
+                continue;
             };
-            let derefed = deref_if_copy(inner, &boxed_ref);
-            let now_a_value = derefed != boxed_ref;
-            emit_size_expr(inner, &derefed, !now_a_value, w, schema);
-        }
-        ResolvedTypeRef::Constrained { inner, .. } => {
-            emit_size_expr(inner, accessor, is_ref, w, schema)
-        }
-        // wire cost is a small varint index, not the string; flat estimate is fine
-        // since this only drives Vec::reserve, not correctness
-        ResolvedTypeRef::Interned(_) => {
-            w.line("size += 10;");
-        }
-        ResolvedTypeRef::ImportedSchema { alias, version, .. } => {
-            let module = alias.to_snake_case();
-            let ref_prefix = if is_ref { "" } else { "&" };
-            w.line(&format!(
-                "size += {module}::size_hint_v{version}({ref_prefix}{accessor});"
-            ));
-        }
-    }
-}
-
-fn emit_size_hint_vn_fn(
-    schema: &ResolvedSchema,
-    vl: &VersionLineage,
-    lt: &str,
-    w: &mut CodeWriter,
-) {
-    let name = &schema.name_hint;
-    let v = vl.version;
-
-    w.line(&format!(
-        "pub fn size_hint_v{v}{lt}(__value: &{name}{lt}) -> usize {{"
-    ));
-    w.indent();
-
-    let opt_count = vl
-        .fields
-        .iter()
-        .filter(|fl| matches!(fl.source_ty, ResolvedTypeRef::Optional(_)))
-        .count();
-    let header_bytes = opt_count.div_ceil(8);
-
-    if vl.fields.is_empty() {
-        w.line("0usize");
-    } else {
-        w.line("let mut size = 0usize;");
-        if header_bytes > 0 {
-            w.line(&format!("size += {header_bytes};"));
-        }
-        for fl in &vl.fields {
-            emit_vn_field_size_hint(schema, fl, w);
-        }
-        w.line("size");
-    }
-
-    w.dedent();
-    w.line("}");
-}
-
-fn emit_vn_field_size_hint(schema: &ResolvedSchema, fl: &FieldLineage, w: &mut CodeWriter) {
-    match &fl.source_ty {
-        ResolvedTypeRef::Optional(inner_src) => {
-            emit_vn_optional_field_size_hint(schema, fl, inner_src, w);
-        }
-        _ => emit_vn_nonoptional_field_size_hint(schema, fl, w),
-    }
-}
-
-fn emit_vn_nonoptional_field_size_hint(
-    schema: &ResolvedSchema,
-    fl: &FieldLineage,
-    w: &mut CodeWriter,
-) {
-    match &fl.mapping {
-        FieldMapping::Discard => emit_default_size(schema, &fl.source_ty, w),
-        FieldMapping::PassThrough { target_name } => {
-            let target_field = schema
-                .versions
-                .last()
-                .unwrap()
-                .fields
-                .iter()
-                .find(|f| f.name == *target_name)
-                .unwrap();
-            if target_field.lazy {
-                emit_lazy_size(target_name, &fl.source_ty, schema, w);
-            } else {
-                let accessor = format!("__value.{target_name}");
-                if matches!(target_field.ty, ResolvedTypeRef::Optional(_))
-                    && !matches!(fl.source_ty, ResolvedTypeRef::Optional(_))
-                {
-                    w.line(&format!("if let Some(__val) = &{accessor} {{"));
-                    w.indent();
-                    emit_size_expr(&fl.source_ty, "__val", true, w, schema);
-                    w.dedent();
-                    w.line("}");
+            if dst.lazy {
+                self.emit_lazy_op(&dst.name, source_ty, false);
+                continue;
+            }
+            let (ty, is_opt) = dst.ty.split_optional();
+            let acc = format!("__value.{}", dst.name);
+            let emit = |g: &mut Self, var: &str| {
+                if src == ty {
+                    g.emit_size_expr(src, var, is_opt);
                 } else {
-                    emit_size_expr(&fl.source_ty, &accessor, false, w, schema);
+                    g.emit_vn_cast_size_hint(src, ty, var, is_opt);
                 }
+            };
+            if is_opt {
+                self.sc(format_args!("if let Some(__val) = &{acc} {{"), |g| emit(g, "__val"));
+            } else {
+                emit(self, &acc);
             }
         }
-        FieldMapping::Cast {
-            target_name,
-            from,
-            to,
-        } => {
-            let target_is_lazy = schema
-                .versions
-                .last()
-                .unwrap()
-                .fields
-                .iter()
-                .find(|f| f.name == *target_name)
-                .unwrap()
-                .lazy;
-            if target_is_lazy {
-                emit_default_size(schema, from, w);
-            } else {
-                let (f_inner, t_inner) = match (from, to) {
-                    (ResolvedTypeRef::Optional(f), ResolvedTypeRef::Optional(t)) => {
-                        (f.as_ref(), t.as_ref())
+        self.line("size");
+    }
+
+    fn emit_vn_cast_size_hint(&mut self, from: &ResolvedTypeRef, to: &ResolvedTypeRef, acc: &str, is_ref: bool) {
+        use ResolvedTypeRef::*;
+        match (from, to) {
+            (FixedArray(elem, n), FixedArray(..) | Map(..)) => match type_info(elem).wire_size {
+                WireSize::Fixed(s) => {
+                    if *n * s > 0 {
+                        ln!(self, "size += {};", n * s);
                     }
-                    (ResolvedTypeRef::Optional(f), t) => (f.as_ref(), t),
-                    (f, ResolvedTypeRef::Optional(t)) => (f, t.as_ref()),
-                    (f, t) => (f, t),
+                }
+                WireSize::Variable if matches!(to, Map(..)) => {
+                    self.sc(format_args!("for __i in 0i32..{n}i32 {{\n    if let Some(__v) = {acc}.get(&__i) {{"), |g| {
+                        g.indent();
+                        g.emit_size_expr(elem, "__v", true);
+                        g.dedent();
+                        g.line("} else {");
+                        g.indent();
+                        g.emit_default_size(elem);
+                        g.dedent();
+                        g.line("}");
+                    })
+                }
+                WireSize::Variable => self.emit_size_expr(from, acc, is_ref),
+            },
+            (FixedDeltaArray(_, n), FixedDeltaArray(_, m)) => {
+                let len = n.min(m);
+                ln!(self, "size += fixed_delta_array_size_hint(&{acc}[..{len}]);");
+                if n > m {
+                    ln!(self, "size += {};", n - m);
+                }
+            }
+            _ => self.emit_size_expr(from, acc, is_ref),
+        }
+    }
+
+    fn emit_default_size(&mut self, ty: &ResolvedTypeRef) {
+        let n = self.default_size(ty);
+        if n != 0 {
+            ln!(self, "size += {n};");
+        }
+    }
+
+    // Fold repeated defaults once, even for large fixed arrays and maps.
+    fn default_size(&self, ty: &ResolvedTypeRef) -> usize {
+        use ResolvedTypeRef::*;
+        if let WireSize::Fixed(n) = type_info(ty).wire_size {
+            return n;
+        }
+        match ty {
+            Scalar(id) if !is_primitive(&id.name) => self.schema.types.types.get(id).map_or(0, |h| {
+                let header = optional_count(h.fields.iter().map(|f| &f.ty)).div_ceil(8);
+                header + h.fields.iter().filter(|f| !matches!(f.ty, Optional(_))).map(|f| self.default_size(&f.ty)).sum::<usize>()
+            }),
+            Scalar(_) | Array(_) | Map(..) | DeltaArray(_) => 1,
+            Union(id) => usize::from(self.schema.unions.unions.get(id).map_or(1, ResolvedUnion::discriminant_width)) + 1,
+            FixedArray(i, n) => n * self.default_size(i),
+            FixedDeltaArray(_, n) => *n,
+            FixedMap(k, v, n) => n * (self.default_size(k) + self.default_size(v)),
+            Tuple(els) => els.iter().map(|e| self.default_size(e)).sum(),
+            Boxed(i) | Constrained { inner: i, .. } => self.default_size(i),
+            Interned(_) => 10,
+            _ => 0,
+        }
+    }
+
+    fn emit_lazy_op(&mut self, field_name: &str, wire_ty: &ResolvedTypeRef, is_write: bool) {
+        let (inner_ty, is_opt) = wire_ty.split_optional();
+        self.sc(format_args!("match &__value.{field_name} {{"), |g| {
+            if is_write {
+                g.line("LazyView::Raw { buf, .. } if !buf.is_empty() => __buf.extend_from_slice(buf),");
+                if is_opt {
+                    g.line("LazyView::Raw { .. } => {}");
+                } else {
+                    g.sc("LazyView::Raw { .. } => {", |g| g.emit_vn_default_write(wire_ty));
+                }
+            } else if is_opt {
+                g.line("LazyView::Raw { buf, .. } => size += buf.len(),");
+            } else {
+                g.line("LazyView::Raw { buf, .. } if !buf.is_empty() => size += buf.len(),\nLazyView::Raw { .. } => size += 16,");
+            }
+            g.sc("LazyView::Owned(__val) => {", |g| {
+                let emit_i = |var: &str, deref: &str, g: &mut Self| match (is_write, inner_ty) {
+                    (true, ResolvedTypeRef::DeltaArray(_)) => ln!(g, "write_delta_array(__buf, {deref});"),
+                    (true, ResolvedTypeRef::FixedDeltaArray(..)) => ln!(g, "write_fixed_delta_array(__buf, {deref});"),
+                    (true, _) => g.emit_write_expr(inner_ty, &deref_if_copy(inner_ty, var), false, true),
+                    (false, ResolvedTypeRef::DeltaArray(_)) => ln!(g, "size += delta_array_size_hint({deref});"),
+                    (false, ResolvedTypeRef::FixedDeltaArray(..)) => ln!(g, "size += fixed_delta_array_size_hint({deref});"),
+                    (false, _) => g.emit_size_expr(inner_ty, var, true),
                 };
-                if matches!(from, ResolvedTypeRef::Optional(_))
-                    && matches!(to, ResolvedTypeRef::Optional(_))
-                {
-                    w.line(&format!("if let Some(__val) = &__value.{target_name} {{"));
-                    w.indent();
-                    emit_vn_cast_size_hint(schema, f_inner, t_inner, "__val", true, w);
-                    w.dedent();
-                    w.line("}");
-                } else if matches!(from, ResolvedTypeRef::Optional(_)) {
-                    emit_vn_cast_size_hint(
-                        schema,
-                        f_inner,
-                        t_inner,
-                        &format!("__value.{target_name}"),
-                        false,
-                        w,
-                    );
-                } else if matches!(to, ResolvedTypeRef::Optional(_)) {
-                    w.line(&format!("if let Some(__val) = &__value.{target_name} {{"));
-                    w.indent();
-                    emit_vn_cast_size_hint(schema, f_inner, t_inner, "__val", true, w);
-                    w.dedent();
-                    w.line("}");
+                if is_opt {
+                    g.sc("if let Some(__inner) = __val {", |g| emit_i("__inner", "__inner", g));
                 } else {
-                    emit_vn_cast_size_hint(
-                        schema,
-                        f_inner,
-                        t_inner,
-                        &format!("__value.{target_name}"),
-                        false,
-                        w,
-                    );
+                    emit_i("__val", "&**__val", g);
                 }
-            }
-        }
+            });
+        });
     }
-}
-
-fn emit_vn_optional_field_size_hint(
-    schema: &ResolvedSchema,
-    fl: &FieldLineage,
-    inner_src: &ResolvedTypeRef,
-    w: &mut CodeWriter,
-) {
-    match &fl.mapping {
-        FieldMapping::Discard => {}
-        FieldMapping::PassThrough { target_name } => {
-            let target_is_lazy = schema
-                .versions
-                .last()
-                .unwrap()
-                .fields
-                .iter()
-                .find(|f| f.name == *target_name)
-                .unwrap()
-                .lazy;
-            if target_is_lazy {
-                emit_lazy_size(target_name, &fl.source_ty, schema, w);
-            } else {
-                w.line(&format!("if let Some(__val) = &__value.{target_name} {{"));
-                w.indent();
-                emit_size_expr(inner_src, "__val", true, w, schema);
-                w.dedent();
-                w.line("}");
-            }
-        }
-        FieldMapping::Cast {
-            target_name,
-            from,
-            to,
-        } => {
-            let target_is_lazy = schema
-                .versions
-                .last()
-                .unwrap()
-                .fields
-                .iter()
-                .find(|f| f.name == *target_name)
-                .unwrap()
-                .lazy;
-            if !target_is_lazy {
-                let (f_inner, t_inner) = match (from, to) {
-                    (ResolvedTypeRef::Optional(f), ResolvedTypeRef::Optional(t)) => {
-                        (f.as_ref(), t.as_ref())
-                    }
-                    (ResolvedTypeRef::Optional(f), t) => (f.as_ref(), t),
-                    (f, ResolvedTypeRef::Optional(t)) => (f, t.as_ref()),
-                    (f, t) => (f, t),
-                };
-                if matches!(to, ResolvedTypeRef::Optional(_)) {
-                    w.line(&format!("if let Some(__val) = &__value.{target_name} {{"));
-                    w.indent();
-                    emit_vn_cast_size_hint(schema, f_inner, t_inner, "__val", true, w);
-                    w.dedent();
-                    w.line("}");
-                } else {
-                    emit_vn_cast_size_hint(
-                        schema,
-                        f_inner,
-                        t_inner,
-                        &format!("__value.{target_name}"),
-                        false,
-                        w,
-                    );
-                }
-            }
-        }
-    }
-}
-
-fn emit_vn_cast_size_hint(
-    schema: &ResolvedSchema,
-    from: &ResolvedTypeRef,
-    to: &ResolvedTypeRef,
-    accessor: &str,
-    is_ref: bool,
-    w: &mut CodeWriter,
-) {
-    use ResolvedTypeRef::*;
-    match (from, to) {
-        (FixedArray(elem, f_n), FixedArray(..)) => {
-            if let WireSize::Fixed(s) = type_info(elem).wire_size {
-                if *f_n == 1 {
-                    w.line(&format!("size += {s};"))
-                } else {
-                    if s == 1 {
-                        w.line(&format!("size += {f_n};"))
-                    } else {
-                        w.line(&format!("size += {f_n} * {s};"))
-                    }
-                }
-            } else {
-                emit_size_expr(from, accessor, is_ref, w, schema);
-            }
-        }
-        (FixedDeltaArray(_, f_n), FixedDeltaArray(..)) => {
-            w.line(&format!(
-                "size += fixed_delta_array_size_hint(&{accessor}[..{f_n}]);"
-            ));
-        }
-        (FixedArray(elem, n), Map(_, _)) => {
-            // mirrors encode_vN: writes exactly N values, so size walks the same window.
-            if let WireSize::Fixed(s) = type_info(elem).wire_size {
-                if *n == 1 {
-                    w.line(&format!("size += {s};"));
-                } else if s == 1 {
-                    w.line(&format!("size += {n};"));
-                } else {
-                    w.line(&format!("size += {n} * {s};"));
-                }
-            } else {
-                w.line("let mut __written = 0usize;");
-                w.line(&format!("for (_, __v) in {accessor}.iter().take({n}) {{"));
-                w.indent();
-                emit_size_expr(elem, "__v", true, w, schema);
-                w.line("__written += 1;");
-                w.dedent();
-                w.line("}");
-                w.line(&format!("for _ in __written..{n} {{"));
-                w.indent();
-                emit_default_size(schema, elem, w);
-                w.dedent();
-                w.line("}");
-            }
-        }
-        _ => emit_size_expr(from, accessor, is_ref, w, schema),
-    }
-}
-
-fn emit_default_size(schema: &ResolvedSchema, ty: &ResolvedTypeRef, w: &mut CodeWriter) {
-    let info = type_info(ty);
-    match ty {
-        ResolvedTypeRef::Scalar(id) if is_primitive(&id.name) => {
-            if let WireSize::Fixed(n) = info.wire_size {
-                w.line(&format!("size += {n};"));
-            } else {
-                w.line("size += 1;");
-            }
-        }
-        ResolvedTypeRef::Scalar(id) => {
-            if let Some(hist) = schema.types.types.get(id) {
-                let opt_count = hist
-                    .fields
-                    .iter()
-                    .filter(|f| matches!(f.ty, ResolvedTypeRef::Optional(_)))
-                    .count();
-                let hb = opt_count.div_ceil(8);
-                if hb > 0 {
-                    w.line(&format!("size += {hb};"));
-                }
-                for field in &hist.fields {
-                    if !matches!(field.ty, ResolvedTypeRef::Optional(_)) {
-                        emit_default_size(schema, &field.ty, w);
-                    }
-                }
-            }
-        }
-        ResolvedTypeRef::Enum(_, width) => w.line(&format!("size += {width};")),
-        ResolvedTypeRef::Union(id) => {
-            let width = schema
-                .unions
-                .unions
-                .get(id)
-                .map(|u| u.discriminant_width())
-                .unwrap_or(1);
-            // discriminant (fixed width) + a zero-length payload's 1-byte varint length prefix
-            w.line(&format!("size += {};", width + 1));
-        }
-        ResolvedTypeRef::Bitset(id, _) => {
-            let width = schema
-                .bitsets
-                .bitsets
-                .get(id)
-                .map_or(1, ResolvedBitset::byte_width);
-            w.line(&format!("size += {width};"));
-        }
-        ResolvedTypeRef::Array(_) | ResolvedTypeRef::Map(_, _) => w.line("size += 1;"),
-        ResolvedTypeRef::DeltaArray(_) => w.line("size += 1;"),
-        ResolvedTypeRef::FixedArray(inner, n) => {
-            if *n > 0 {
-                if let WireSize::Fixed(s) = type_info(inner).wire_size {
-                    let size_str = if *n == 1 {
-                        format!("size += {s};")
-                    } else if s == 1 {
-                        format!("size += {n};")
-                    } else {
-                        format!("size += {n} * {s};")
-                    };
-                    w.line(&size_str);
-                } else {
-                    for _ in 0..*n {
-                        emit_default_size(schema, inner, w);
-                    }
-                }
-            }
-        }
-        ResolvedTypeRef::FixedDeltaArray(_, n) => {
-            if *n > 0 {
-                w.line(&format!("size += {n};"));
-            }
-        }
-        ResolvedTypeRef::FixedString(n) => w.line(&format!("size += {n};")),
-        ResolvedTypeRef::FixedMap(k, v, n) => {
-            if *n > 0 {
-                if let (WireSize::Fixed(ks), WireSize::Fixed(vs)) =
-                    (type_info(k).wire_size, type_info(v).wire_size)
-                {
-                    if *n > 0 {
-                        let entry_size = ks + vs;
-                        let size_str = if *n == 1 {
-                            format!("size += {entry_size};")
-                        } else {
-                            format!("size += {n} * ({ks} + {vs});")
-                        };
-                        w.line(&size_str);
-                    }
-                } else {
-                    for _ in 0..*n {
-                        emit_default_size(schema, k, w);
-                        emit_default_size(schema, v, w);
-                    }
-                }
-            }
-        }
-        ResolvedTypeRef::Tuple(elements) => {
-            for elem in elements {
-                emit_default_size(schema, elem, w);
-            }
-        }
-        ResolvedTypeRef::VFloat { .. } => {
-            if let WireSize::Fixed(n) = info.wire_size {
-                w.line(&format!("size += {n};"));
-            }
-        }
-        ResolvedTypeRef::Boxed(inner) => emit_default_size(schema, inner, w),
-        ResolvedTypeRef::Constrained { inner, .. } => emit_default_size(schema, inner, w),
-        ResolvedTypeRef::Interned(_) => w.line("size += 10;"),
-        ResolvedTypeRef::Optional(_) | ResolvedTypeRef::ImportedSchema { .. } => {}
-    }
-}
-
-fn emit_lazy_encode(
-    field_name: &str,
-    wire_ty: &ResolvedTypeRef,
-    schema: &ResolvedSchema,
-    w: &mut CodeWriter,
-) {
-    let is_optional = matches!(wire_ty, ResolvedTypeRef::Optional(_));
-    let inner_ty = match wire_ty {
-        ResolvedTypeRef::Optional(i) => i.as_ref(),
-        t => t,
-    };
-
-    w.line(&format!("match &__value.{field_name} {{"));
-    w.indent();
-    w.line("LazyView::Raw { buf, .. } if !buf.is_empty() => __buf.extend_from_slice(buf),");
-    if !is_optional {
-        w.line("LazyView::Raw { .. } => {");
-        w.indent();
-        emit_vn_default_write(wire_ty, schema, w);
-        w.dedent();
-        w.line("}");
-    } else {
-        w.line("LazyView::Raw { .. } => {}");
-    }
-
-    if is_optional {
-        w.line("LazyView::Owned(__val) => {");
-        w.indent();
-        w.line("if let Some(__inner) = __val {");
-        w.indent();
-        match inner_ty {
-            ResolvedTypeRef::DeltaArray(_) => w.line("write_delta_array(__buf, __inner);"),
-            ResolvedTypeRef::FixedDeltaArray(_, _) => {
-                w.line("write_fixed_delta_array(__buf, __inner);")
-            }
-            _ => emit_write_expr(inner_ty, &deref_if_copy(inner_ty, "__inner"), None, true, w),
-        }
-        w.dedent();
-        w.line("}");
-        w.dedent();
-        w.line("}");
-    } else {
-        w.line("LazyView::Owned(__val) => {");
-        w.indent();
-        match inner_ty {
-            ResolvedTypeRef::DeltaArray(_) => w.line("write_delta_array(__buf, &**__val);"),
-            ResolvedTypeRef::FixedDeltaArray(_, _) => {
-                w.line("write_fixed_delta_array(__buf, &**__val);")
-            }
-            _ => emit_write_expr(inner_ty, &deref_if_copy(inner_ty, "__val"), None, true, w),
-        }
-        w.dedent();
-        w.line("}");
-    }
-
-    w.dedent();
-    w.line("}");
-}
-
-fn emit_lazy_size(
-    field_name: &str,
-    wire_ty: &ResolvedTypeRef,
-    schema: &ResolvedSchema,
-    w: &mut CodeWriter,
-) {
-    let is_optional = matches!(wire_ty, ResolvedTypeRef::Optional(_));
-    let inner_ty = match wire_ty {
-        ResolvedTypeRef::Optional(i) => i.as_ref(),
-        t => t,
-    };
-
-    w.line(&format!("match &__value.{field_name} {{"));
-    w.indent();
-    if is_optional {
-        w.line("LazyView::Raw { buf, .. } => size += buf.len(),");
-    } else {
-        w.line("LazyView::Raw { buf, .. } if !buf.is_empty() => size += buf.len(),");
-        w.line("LazyView::Raw { .. } => size += 16,");
-    }
-
-    if is_optional {
-        w.line("LazyView::Owned(__val) => {");
-        w.indent();
-        w.line("if let Some(__inner) = __val {");
-        w.indent();
-        match inner_ty {
-            ResolvedTypeRef::DeltaArray(_) => w.line("size += delta_array_size_hint(__inner);"),
-            ResolvedTypeRef::FixedDeltaArray(_, _) => {
-                w.line("size += fixed_delta_array_size_hint(__inner);")
-            }
-            _ => emit_size_expr(inner_ty, "__inner", true, w, schema),
-        }
-        w.dedent();
-        w.line("}");
-        w.dedent();
-        w.line("}");
-    } else {
-        w.line("LazyView::Owned(__val) => {");
-        w.indent();
-        match inner_ty {
-            ResolvedTypeRef::DeltaArray(_) => w.line("size += delta_array_size_hint(&**__val);"),
-            ResolvedTypeRef::FixedDeltaArray(_, _) => {
-                w.line("size += fixed_delta_array_size_hint(&**__val);")
-            }
-            _ => emit_size_expr(inner_ty, "__val", true, w, schema),
-        }
-        w.dedent();
-        w.line("}");
-    }
-
-    w.dedent();
-    w.line("}");
 }

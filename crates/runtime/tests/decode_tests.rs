@@ -240,3 +240,53 @@ fn full_u64_version_range_and_schema_bound_fixed_payload() {
     assert_eq!(read_envelope(&wire, &mut pos, schema).unwrap().version, 2);
     assert_eq!(pos, wire.len());
 }
+
+#[test]
+fn collection_and_intern_readers_reject_oversized_counts() {
+    let mut huge = Vec::new();
+    write_varint32(&mut huge, (MAX_COLLECTION_ELEMENTS + 1) as u32);
+    assert_eq!(
+        read_collection_len(&huge, &mut 0, 1),
+        Err(Error::InvalidLength)
+    );
+    assert_eq!(
+        read_delta_array::<u32>(&huge, &mut 0),
+        Err(Error::InvalidLength)
+    );
+    assert_eq!(read_intern_table(&huge, &mut 0), Err(Error::InvalidLength));
+
+    // Count within MAX_COLLECTION_ELEMENTS but exceeding remaining payload bytes.
+    let mut short = Vec::new();
+    write_varint32(&mut short, 100);
+    assert_eq!(
+        read_collection_len(&short, &mut 0, 1),
+        Err(Error::UnexpectedEof)
+    );
+    assert_eq!(
+        read_delta_array::<u8>(&short, &mut 0),
+        Err(Error::UnexpectedEof)
+    );
+}
+
+#[test]
+fn delta_small_ints_wrap_cleanly_on_overflowing_deltas() {
+    // Craft a delta array [200u8, delta=+100] -> wraps to 44u8 instead of panicking in debug mode.
+    let mut wire = Vec::new();
+    write_varint32(&mut wire, 2);
+    write_varint32(&mut wire, 200);
+    write_varint32(&mut wire, zigzag_encode(100) as u32);
+    let mut pos = 0;
+    let decoded = read_delta_array::<u8>(&wire, &mut pos).unwrap();
+    assert_eq!(decoded.as_slice(), &[200u8, 44u8]);
+    assert_eq!(pos, wire.len());
+
+    // Same for signed i8: [100i8, delta=+50] -> wraps to -106i8.
+    let mut wire_i8 = Vec::new();
+    write_varint32(&mut wire_i8, 2);
+    write_varint32(&mut wire_i8, zigzag_encode(100) as u32);
+    write_varint32(&mut wire_i8, zigzag_encode(50) as u32);
+    let mut pos = 0;
+    let decoded = read_delta_array::<i8>(&wire_i8, &mut pos).unwrap();
+    assert_eq!(decoded.as_slice(), &[100i8, -106i8]);
+    assert_eq!(pos, wire_i8.len());
+}

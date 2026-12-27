@@ -1,119 +1,112 @@
-use serde_json::{Value, json};
-use std::fmt::Write;
+use super::plan::FieldPlan;
+use std::collections::BTreeMap;
+use std::fmt::{self, Write};
 
 pub(super) const PRINT_WIDTH: usize = 80;
 
 pub(super) fn string_literal(value: &str) -> String {
-    let literal = json!(value).to_string();
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => write!(out, "\\u{:04x}", c as u32).unwrap(),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
     if value.matches('"').count() > value.matches('\'').count() {
-        let value = &literal[1..literal.len() - 1];
-        format!("'{}'", value.replace("\\\"", "\"").replace('\'', "\\'"))
+        format!("'{}'", out[1..out.len() - 1].replace("\\\"", "\"").replace('\'', "\\'"))
     } else {
-        literal
+        out
     }
 }
 
-pub(super) fn property_key(value: &str) -> String {
-    if value.as_bytes().split_first().is_some_and(|(first, rest)| {
-        (first.is_ascii_alphabetic() || matches!(first, b'_' | b'$'))
-            && rest
-                .iter()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'$'))
-    }) {
-        value.to_owned()
+pub(super) fn property_key(v: &str) -> String {
+    let ok = v.as_bytes().split_first().is_some_and(|(a, r)| {
+        (a.is_ascii_alphabetic() || matches!(a, b'_' | b'$')) && r.iter().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'$'))
+    });
+    if ok { v.into() } else { string_literal(v) }
+}
+
+pub(super) fn data_key(v: &str) -> String {
+    if v == "__proto__" { r#"["__proto__"]"#.into() } else { property_key(v) }
+}
+
+pub(super) fn emit_type_union(out: &mut String, name: &str, members: &[String]) {
+    let line = format!("type {name} = {};", members.join(" | "));
+    if line.chars().count() <= PRINT_WIDTH {
+        writeln!(out, "{line}").unwrap();
     } else {
-        string_literal(value)
+        writeln!(out, "type {name} =").unwrap();
+        for (i, m) in members.iter().enumerate() {
+            writeln!(out, "  | {m}{}", if i + 1 == members.len() { ";" } else { "" }).unwrap();
+        }
     }
 }
 
-pub(super) fn data_key(value: &str) -> String {
-    if value == "__proto__" {
-        r#"["__proto__"]"#.to_owned()
+pub(super) fn emit_bracket_list(out: &mut String, ind: usize, pre: &str, items: &[String], suf: &str) {
+    let line = format!("{:ind$}{pre}[{}]{suf}", "", items.join(", "));
+    if line.chars().count() <= PRINT_WIDTH {
+        writeln!(out, "{line}").unwrap();
     } else {
-        property_key(value)
+        writeln!(out, "{:ind$}{pre}[", "").unwrap();
+        for item in items {
+            writeln!(out, "{:w$}{item},", "", w = ind + 2).unwrap();
+        }
+        writeln!(out, "{:ind$}]{suf}", "").unwrap();
     }
 }
 
-fn inline_value(value: &Value) -> Option<String> {
-    match value {
-        Value::Array(items) => {
-            if items.len() > 1
-                && items
-                    .iter()
-                    .all(|item| item.as_array().is_some_and(|row| row.len() > 1))
-            {
-                return None;
-            }
-            let values = items.iter().map(inline_value).collect::<Option<Vec<_>>>()?;
-            Some(format!("[{}]", values.join(", ")))
-        }
-        Value::Object(properties) if properties.is_empty() => Some("{}".to_owned()),
-        Value::Object(_) => None,
-        Value::String(value) => Some(string_literal(value)),
-        Value::Number(value) => Some(value.to_string().replace("e+", "e")),
-        _ => Some(value.to_string()),
+pub(super) fn emit_record(out: &mut String, fields: &[FieldPlan]) {
+    if fields.is_empty() {
+        return out.push_str("  return {};\n");
     }
+    out.push_str("  return {\n");
+    for (i, f) in fields.iter().enumerate() {
+        writeln!(out, "    {}: v{i},", data_key(&f.name)).unwrap();
+    }
+    out.push_str("  };\n");
 }
 
-// Schema metadata uses ordinary TypeScript literals with one property per line.
-// Keep short wire descriptors together and wrap long literal arrays in place.
-pub(super) fn emit_value(out: &mut String, value: &Value, indent: usize) {
-    let column = out.rsplit('\n').next().unwrap_or_default().chars().count();
-    match value {
-        Value::Object(properties) if !properties.is_empty() => {
-            out.push_str("{\n");
-            for (key, value) in properties {
-                write!(
-                    out,
-                    "{:indent$}{}: ",
-                    "",
-                    property_key(key),
-                    indent = indent + 2
-                )
-                .unwrap();
-                emit_value(out, value, indent + 2);
-                out.push_str(",\n");
-            }
-            write!(out, "{:indent$}}}", "").unwrap();
-        }
-        Value::Array(items) => {
-            let numeric = items.iter().all(Value::is_number);
-            if let Some(flat) = inline_value(value)
-                && (items.is_empty() || column + flat.chars().count() < PRINT_WIDTH)
-            {
-                out.push_str(&flat);
-                return;
-            }
-            out.push_str("[\n");
-            let child_indent = indent + 2;
-            if numeric {
-                let mut column = child_indent;
-                write!(out, "{:child_indent$}", "").unwrap();
-                for item in items {
-                    let literal = inline_value(item).unwrap();
-                    let width = literal.len() + 1;
-                    if column > child_indent && column + width + 1 > PRINT_WIDTH {
-                        writeln!(out).unwrap();
-                        write!(out, "{:child_indent$}", "").unwrap();
-                        column = child_indent;
-                    }
-                    if column > child_indent {
-                        out.push(' ');
-                        column += 1;
-                    }
-                    write!(out, "{literal},").unwrap();
-                    column += width;
-                }
-                out.push('\n');
-            } else {
-                for item in items {
-                    write!(out, "{:child_indent$}", "").unwrap();
-                    emit_value(out, item, child_indent);
-                    out.push_str(",\n");
-                }
-            }
-            write!(out, "{:indent$}]", "").unwrap();
-        }
-        _ => out.push_str(&inline_value(value).unwrap()),
+pub(super) fn emit_number_map<K: AsRef<str>, V: fmt::Display>(out: &mut String, entries: &BTreeMap<K, V>, ind: usize) {
+    if entries.is_empty() {
+        return out.push_str("{}");
     }
+    out.push_str("{\n");
+    for (k, v) in entries {
+        writeln!(out, "{:w$}{}: {v},", "", property_key(k.as_ref()), w = ind + 2).unwrap();
+    }
+    write!(out, "{:ind$}}}", "").unwrap();
+}
+
+pub(super) fn emit_byte_array(out: &mut String, bytes: &[u8], ind: usize) {
+    let col = out.rsplit('\n').next().unwrap_or_default().chars().count();
+    let flat = format!("[{}]", bytes.iter().map(u8::to_string).collect::<Vec<_>>().join(", "));
+    if bytes.is_empty() || col + flat.chars().count() < PRINT_WIDTH {
+        return out.push_str(&flat);
+    }
+    let child = ind + 2;
+    let mut c = child;
+    write!(out, "[\n{:child$}", "").unwrap();
+    for b in bytes {
+        let lit = b.to_string();
+        if c > child && c + lit.len() + 2 > PRINT_WIDTH {
+            write!(out, "\n{:child$}", "").unwrap();
+            c = child;
+        }
+        if c > child {
+            out.push(' ');
+            c += 1;
+        }
+        write!(out, "{lit},").unwrap();
+        c += lit.len() + 1;
+    }
+    write!(out, "\n{:ind$}]", "").unwrap();
 }

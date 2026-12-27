@@ -1,22 +1,12 @@
 use super::super::literals::string_literal;
-use super::super::readers::fixed_scalar;
+use super::super::plan::{FieldPlan, TsDefault, WireType};
 use super::access::Access;
-use super::records::{bitmap, members};
-use super::{Op, Program, call, cast, literal, name, tag};
-use serde_json::Value;
+use super::records::bitmap;
+use super::{Op, Program, RuntimeProfile, call, emit_call, literal, put};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
-const SEEK_PATH_ERROR: &str = "  return invalid(`Unknown seekable Pojoc path ${path}`);\n}\n";
-
-fn emit_seek_cases(out: &mut String, cases: &[(String, String)]) {
-    out.push_str("      switch (path) {\n");
-    for (path, reader) in cases {
-        writeln!(out, "        case {}:", string_literal(path)).unwrap();
-        call(out, 10, "return ", reader, &["r"], ";");
-    }
-    out.push_str("      }\n      break;\n");
-}
+const SEEK_ERR: &str = "  return invalid(`Unknown seekable Pojoc path ${path}`);\n}";
 
 #[derive(Clone, Copy)]
 struct Position {
@@ -24,361 +14,237 @@ struct Position {
     index: usize,
 }
 
+enum Leaf<'a> {
+    Default(&'a TsDefault),
+    Read { position: Position, validate_source: bool, convert_from: Option<&'a WireType> },
+}
+
 struct Route<'a> {
     prefix: Vec<Position>,
     leaf: Leaf<'a>,
-    target: &'a Value,
+    target: &'a FieldPlan,
     validate_target: bool,
 }
 
-enum Leaf<'a> {
-    Default(&'a Value),
-    Read {
-        position: Position,
-        validate_source: bool,
-        convert_from: Option<&'a Value>,
-    },
-}
-
-fn seek_needs_table(ty: &Value) -> bool {
-    if let Some(scalar) = ty.as_str() {
-        return scalar == "intern";
-    }
-    match tag(ty) {
-        "optional" | "constraint" | "box" | "array" => seek_needs_table(&ty[1]),
-        "bytes" | "bits" | "enum" | "vfloat" | "delta" | "import" => false,
-        // Leave composite readers that may reach a nested interned field alone.
-        _ => true,
+fn seek_needs_table(ty: &WireType) -> bool {
+    match ty {
+        WireType::Primitive(s) => *s == "intern",
+        WireType::Optional(i) | WireType::Constraint { inner: i, .. } | WireType::Boxed(i) | WireType::Array { item: i, .. } => {
+            seek_needs_table(i)
+        }
+        WireType::Record { .. } | WireType::Union { .. } | WireType::Map { .. } | WireType::Tuple(_) => true,
+        _ => false,
     }
 }
 
 impl<'a> Program<'a> {
-    pub(super) fn emit_seek(
-        &mut self,
-        out: &mut String,
-        current: usize,
-        intern: bool,
-        compact: bool,
-    ) {
-        let paths = self.seek_paths(current);
+    pub(super) fn emit_seek(&mut self, out: &mut String, current: usize, intern: bool, compact: bool) {
+        let mut paths = Vec::new();
+        self.collect_seek_paths(current, &mut BTreeSet::new(), &mut Vec::new(), &mut paths);
         if paths.is_empty() {
-            out.push_str("\nexport function seek(_input: Input, path: string): never {\n");
-            out.push_str(SEEK_PATH_ERROR);
-            return;
+            return put!(out, "\nexport function seek(_input: Input, path: string): never {{\n{SEEK_ERR}");
         }
-
-        out.push_str(
-            r#"
-export function seek<K extends keyof __Current & string>(
-  input: Input,
-  path: K,
-): __Current[K];
-export function seek(input: Input, path: string): unknown;
-export function seek(input: Input, path: string): unknown {
-"#,
-        );
+        out.push_str("\nexport function seek<K extends keyof __Current & string>(\n  input: Input,\n  path: K,\n): __Current[K];\nexport function seek(input: Input, path: string): unknown;\nexport function seek(input: Input, path: string): unknown {\n");
         let scope = self.layouts[current].scope;
         let current_cases: Vec<_> = paths
             .iter()
-            .map(|(path, fields)| {
-                let route = self.seek_route(current, current, fields).unwrap();
-                (
-                    path.clone(),
-                    self.emit_seek_reader(scope, &route, true, intern),
-                )
+            .map(|(p, fs)| {
+                let route = self.seek_route(current, current, fs).unwrap();
+                (p.clone(), self.emit_seek_reader(scope, &route, true, intern))
             })
             .collect();
-        let versions: Vec<_> = self
-            .roots
-            .iter()
-            .filter_map(|(&(s, version), &layout)| {
-                (s == scope && layout != current).then_some((version, layout))
-            })
-            .collect();
+        let versions: Vec<_> = self.roots.iter().filter_map(|(&(s, v), &l)| (s == scope && l != current).then_some((v, l))).collect();
         if versions.is_empty()
             && let [(path, reader)] = current_cases.as_slice()
         {
-            // The envelope opener has already checked the only supported version.
-            out.push_str("  const r = __openFrame(input);\n  switch (path) {\n");
-            writeln!(out, "    case {}:", string_literal(path)).unwrap();
-            call(out, 6, "return ", reader, &["r"], ";");
-            out.push_str("  }\n");
-            out.push_str(SEEK_PATH_ERROR);
-            return;
+            put!(out, "  const r = __openFrame(input);\n  switch (path) {{\n    case {}:", string_literal(path));
+            call!(out, 6, format!("return {reader}"); "r");
+            return put!(out, "  }}\n{SEEK_ERR}");
         }
-        let mut current_aliases = Vec::new();
-        let mut historical = BTreeMap::<_, Vec<u64>>::new();
-        let mut needs_fallback = false;
-        for (version, old) in versions {
-            let old_intern = self.root(scope, version)["intern"] == true;
+        let (mut aliases, mut hist, mut fallback) = (Vec::new(), BTreeMap::<_, Vec<u64>>::new(), false);
+        for (ver, old) in versions {
+            let old_intern = self.root(scope, ver).intern;
             if old_intern == intern && self.seek_equivalent(old, current) {
-                current_aliases.push(version);
+                aliases.push(ver);
             } else if compact {
-                needs_fallback = true;
+                fallback = true;
             } else {
                 let cases: Vec<_> = paths
                     .iter()
-                    .filter_map(|(path, fields)| {
-                        let route = self.seek_route(old, current, fields)?;
-                        let reader = self.emit_seek_reader(scope, &route, false, old_intern);
-                        Some((path.clone(), reader))
+                    .filter_map(|(p, fs)| {
+                        Some((p.clone(), self.emit_seek_reader(scope, &self.seek_route(old, current, fs)?, false, old_intern)))
                     })
                     .collect();
-                needs_fallback |= cases.len() < paths.len();
+                fallback |= cases.len() < paths.len();
                 if !cases.is_empty() {
-                    historical.entry(cases).or_default().push(version);
+                    hist.entry(cases).or_default().push(ver);
                 }
             }
         }
-
-        out.push_str(
-            "  const r = __openFrame(input);\n  switch (r.version) {\n    case version:\n",
-        );
-        for version in current_aliases {
-            writeln!(out, "    case {version}n:").unwrap();
-        }
-        emit_seek_cases(out, &current_cases);
-        for (cases, versions) in historical {
-            for version in versions {
-                writeln!(out, "    case {version}n:").unwrap();
+        let emit_cases = |out: &mut String, cases: &[(String, String)]| {
+            out.push_str("      switch (path) {\n");
+            for (p, r) in cases {
+                put!(out, "        case {}:", string_literal(p));
+                call!(out, 10, format!("return {r}"); "r");
             }
-            emit_seek_cases(out, &cases);
+            out.push_str("      }\n      break;\n");
+        };
+        out.push_str("  const r = __openFrame(input);\n  switch (r.version) {\n    case version:\n");
+        for v in aliases {
+            put!(out, "    case {v}n:");
+        }
+        emit_cases(out, &current_cases);
+        for (cases, vers) in hist {
+            for v in vers {
+                put!(out, "    case {v}n:");
+            }
+            emit_cases(out, &cases);
         }
         out.push_str("  }\n");
-        if needs_fallback {
+        if fallback {
             out.push_str("  switch (path) {\n");
-            for (index, (path, _)) in paths.iter().enumerate() {
-                let block = if index + 1 == paths.len() { " {" } else { "" };
-                writeln!(out, "    case {}:{block}", string_literal(path)).unwrap();
+            for (i, (p, _)) in paths.iter().enumerate() {
+                put!(out, "    case {}:{}", string_literal(p), if i + 1 == paths.len() { " {" } else { "" });
             }
-            out.push_str(
-                "      let value: unknown = __decodeFrame(r);\n      for (const name of path.split(\".\")) value = object(value)[name];\n      return value;\n    }\n  }\n",
-            );
+            out.push_str("      let value: unknown = __decodeFrame(r);\n      for (const name of path.split(\".\")) value = object(value)[name];\n      return value;\n    }\n  }\n");
         }
-        out.push_str(SEEK_PATH_ERROR);
+        out.push_str(SEEK_ERR);
     }
 
     fn seek_equivalent(&self, old: usize, current: usize) -> bool {
-        let old = self.layouts[old].fields;
-        let current = self.layouts[current].fields;
-        old.len() == current.len()
-            && old.iter().zip(current).all(|(old, new)| {
-                old["id"] == new["id"]
-                    && old["name"] == new["name"]
-                    && old["ty"] == new["ty"]
-                    && old["tail"] == new["tail"]
-                    && !cast(old)
-                    && !cast(new)
-            })
-    }
-
-    fn seek_paths(&self, root: usize) -> Vec<(String, Vec<&'a Value>)> {
-        let mut paths = Vec::new();
-        self.collect_seek_paths(root, &mut BTreeSet::new(), &mut Vec::new(), &mut paths);
-        paths
+        let (a, b) = (self.layouts[old].fields, self.layouts[current].fields);
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| x.id == y.id && x.name == y.name && x.ty == y.ty && x.tail == y.tail && !x.cast && !y.cast)
     }
 
     fn collect_seek_paths(
         &self,
         layout: usize,
         visiting: &mut BTreeSet<usize>,
-        path: &mut Vec<&'a Value>,
-        paths: &mut Vec<(String, Vec<&'a Value>)>,
+        path: &mut Vec<&'a FieldPlan>,
+        paths: &mut Vec<(String, Vec<&'a FieldPlan>)>,
     ) {
         if !visiting.insert(layout) {
             return;
         }
-        for field in self.layouts[layout].fields {
-            if field["seek"] != true {
-                continue;
-            }
-            path.push(field);
-            paths.push((
-                path.iter()
-                    .map(|field| name(field))
-                    .collect::<Vec<_>>()
-                    .join("."),
-                path.clone(),
-            ));
-            let ty = &field["ty"];
-            if tag(ty) == "record" && field["lazy"] != true {
-                let child = self.record(self.layouts[layout].scope, ty, false);
-                self.collect_seek_paths(child, visiting, path, paths);
+        for f in self.layouts[layout].fields.iter().filter(|f| f.seek) {
+            path.push(f);
+            paths.push((path.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join("."), path.clone()));
+            if let WireType::Record { current, .. } = &f.ty
+                && !f.lazy
+            {
+                self.collect_seek_paths(self.record_id(self.layouts[layout].scope, current), visiting, path, paths);
             }
             path.pop();
         }
         visiting.remove(&layout);
     }
 
-    fn seek_route(&self, old: usize, current: usize, path: &[&'a Value]) -> Option<Route<'a>> {
+    fn seek_route(&self, old: usize, current: usize, path: &[&'a FieldPlan]) -> Option<Route<'a>> {
         let scope = self.layouts[old].scope;
-        let mut wire = old;
-        let mut projection = Some(old);
-        let mut checks = false;
-        let mut prefix = Vec::new();
+        let (mut wire, mut checks, mut prefix) = (old, false, Vec::new());
         for (depth, &target) in path.iter().enumerate() {
-            let last = depth + 1 == path.len();
-            let target_ty = &target["ty"];
-            let validate_target = depth == 0 && self.layouts[current].root;
-            let logical = if let Some(layout) = projection {
-                let source = self.layouts[layout]
-                    .fields
-                    .iter()
-                    .find(|f| f["id"] == target["id"]);
-                let supplied = match source {
-                    None => Some(&target["default"]),
-                    Some(field) if cast(field) && target["lazy"] == true => Some(&Value::Null),
-                    _ => None,
-                };
-                if let Some(supplied) = supplied {
-                    return last.then_some(Route {
-                        prefix,
-                        leaf: Leaf::Default(supplied),
-                        target,
-                        validate_target,
-                    });
-                }
-                source
-            } else {
-                None
-            };
+            let (last, validate_target) = (depth + 1 == path.len(), depth == 0 && self.layouts[current].root);
             let fields = self.layouts[wire].fields;
-            let logical = logical.unwrap_or(target);
-            let index = fields
-                .iter()
-                .position(|field| field["id"] == logical["id"])?;
-            let source = &fields[index];
-            let source_ty = &source["ty"];
-            let convert_from = (cast(source) || source_ty != target_ty).then_some(source_ty);
-            let position = Position {
-                layout: wire,
-                index,
+            let pos = fields.iter().position(|f| f.id == target.id);
+            let supplied = match pos.map(|i| &fields[i]) {
+                None => Some(&target.default),
+                Some(f) if f.cast && target.lazy => Some(&TsDefault::Null),
+                _ => None,
             };
+            if let Some(sup) = supplied {
+                return last.then_some(Route { prefix, leaf: Leaf::Default(sup), target, validate_target });
+            }
+            let index = pos?;
+            let src = &fields[index];
+            let position = Position { layout: wire, index };
             if last {
                 return Some(Route {
                     prefix,
                     leaf: Leaf::Read {
                         position,
                         validate_source: checks,
-                        convert_from,
+                        convert_from: (src.cast || src.ty != target.ty).then_some(&src.ty),
                     },
                     target,
                     validate_target,
                 });
             }
-            if tag(source_ty) != "record" || source["lazy"] == true {
+            let WireType::Record { wire: wk, current: ck } = &src.ty else {
+                return None;
+            };
+            if src.lazy {
                 return None;
             }
             prefix.push(position);
-            wire = self.record(scope, source_ty, true);
-            checks = source_ty[1] == source_ty[2];
-            projection = Some(wire);
+            wire = self.record_id(scope, wk);
+            checks = wk == ck;
         }
         None
     }
 
-    fn emit_seek_reader(
-        &mut self,
-        scope: usize,
-        route: &Route<'a>,
-        current: bool,
-        intern: bool,
-    ) -> String {
+    fn emit_seek_reader(&mut self, scope: usize, route: &Route<'a>, current: bool, intern: bool) -> String {
         let mut body = String::new();
         let needs_table = match route.leaf {
             Leaf::Default(_) => false,
-            Leaf::Read { position, .. } => {
-                seek_needs_table(&self.layouts[position.layout].fields[position.index]["ty"])
-            }
+            Leaf::Read { position, .. } => seek_needs_table(&self.layouts[position.layout].fields[position.index].ty),
         };
         if intern {
             if needs_table {
-                let read = self.use_symbol("readTableOffsets");
-                writeln!(body, "  const table = {read}(r);").unwrap();
+                put!(&mut body, "  const table = {}(r);", self.use_symbol("readTableOffsets"));
             } else {
                 self.use_symbol("skipTable");
                 body.push_str("  skipTable(r);\n");
             }
         }
-        for &position in &route.prefix {
-            let advance = self.emit_seek_position(position);
-            writeln!(body, "  {advance}(r);").unwrap();
+        for &pos in &route.prefix {
+            put!(&mut body, "  {}(r);", self.emit_seek_position(pos));
         }
-        let target_ty = &route.target["ty"];
+        let target_ty = &route.target.ty;
         let value = match route.leaf {
-            Leaf::Default(supplied) => {
-                let default = self.default_expr(scope, target_ty, supplied);
-                writeln!(body, "  const value = {default};").unwrap();
+            Leaf::Default(sup) => {
+                put!(&mut body, "  const value = {};", self.default_expr(scope, target_ty, sup));
                 "value"
             }
-            Leaf::Read {
-                position,
-                validate_source,
-                convert_from,
-            } => {
+            Leaf::Read { position, validate_source, convert_from } => {
                 let access = Access::new(self.layouts[position.layout].fields);
                 let field = &access.fields[position.index];
-                if current && let Some(offset) = access.offsets.get(position.index) {
+                if current && let Some(&off) = access.offsets.get(position.index) {
                     self.use_symbol("takeBytes");
-                    let header = bitmap(&access.fields);
-                    writeln!(
-                        body,
-                        "  const p0 = takeBytes(r, {});",
-                        header + access.width
-                    )
-                    .unwrap();
-                    self.emit_fixed(&mut body, field.ty, 0, 0, header + offset);
+                    let h = bitmap(&access.fields);
+                    put!(&mut body, "  const p0 = takeBytes(r, {});", h + access.width);
+                    self.emit_fixed(&mut body, field.ty, 0, 0, h + off);
                     "v0"
                 } else {
                     let bounded = self.layouts[position.layout].root;
-                    let (reader, mut args) = if current
-                        && field.ty.as_str() == Some("string")
-                        && (!bounded || field.spec["tail"].is_null())
-                    {
-                        (
-                            self.use_symbol("readSeekString").to_owned(),
-                            self.read_args(field.ty),
-                        )
-                    } else if self.profile == Some("bun")
-                        && intern
-                        && field.ty.as_str() == Some("intern")
-                    {
-                        (
-                            self.use_symbol("readSeekInternBun").to_owned(),
-                            self.read_args(field.ty),
-                        )
+                    let (reader, mut args) = if self.profile == RuntimeProfile::Bun && intern && field.ty.is_primitive("intern") {
+                        (self.use_symbol("readSeekInternBun").into(), self.read_args(field.ty))
                     } else {
-                        self.member_reader(scope, field, bounded, cast(field.spec))
+                        self.member_reader(scope, field, bounded, field.spec.cast)
                     };
                     if args.len() == 2 && !(intern && needs_table) {
                         self.use_symbol("emptyTable");
                         args = &["r", "emptyTable"];
                     }
-                    let advance = self.emit_seek_position(position);
-                    let indent = if let Some(bit) = field.bit {
+                    let adv = self.emit_seek_position(position);
+                    let ind = if let Some(bit) = field.bit {
                         self.use_symbol("hasField");
-                        writeln!(body, "  const header = {advance}(r);").unwrap();
-                        writeln!(
-                            body,
-                            "  let source: unknown = null;\n  if (hasField(r, header, {bit})) {{"
-                        )
-                        .unwrap();
-                        call(&mut body, 4, "source = ", &reader, args, ";");
+                        put!(&mut body, "  const header = {adv}(r);\n  let source: unknown = null;\n  if (hasField(r, header, {bit})) {{");
+                        emit_call(&mut body, 4, &format!("source = {reader}"), args);
                         4
                     } else {
-                        writeln!(body, "  {advance}(r);").unwrap();
-                        call(&mut body, 2, "const source = ", &reader, args, ";");
+                        put!(&mut body, "  {adv}(r);");
+                        emit_call(&mut body, 2, &format!("const source = {reader}"), args);
                         2
                     };
                     if validate_source {
-                        self.validate(&mut body, indent, field.ty, "source", &literal(field.spec));
+                        self.validate(&mut body, ind, field.ty, "source", &literal(field.spec));
                     }
                     if field.bit.is_some() {
                         body.push_str("  }\n");
                     }
                     if let Some(from) = convert_from {
-                        let adapt = self.adapt(scope, from, target_ty, false);
-                        writeln!(body, "  const value = {adapt}(source);").unwrap();
+                        put!(&mut body, "  const value = {}(source);", self.adapt(scope, from, target_ty, false));
                         "value"
                     } else {
                         "source"
@@ -389,58 +255,37 @@ export function seek(input: Input, path: string): unknown {
         if route.validate_target {
             self.validate(&mut body, 2, target_ty, value, &literal(route.target));
         }
-        writeln!(body, "  return {value};").unwrap();
-        let (id, build) = self.reserve(Op::Read, scope, format!("seek-read:{body}"));
-        let reader = format!("__seekRead{id}");
-        if build {
-            self.functions[id] = format!("function {reader}(r: Cursor): unknown {{\n{body}}}\n");
-        }
-        reader
+        put!(&mut body, "  return {value};");
+        self.define(Op::Read, scope, format!("seek-read:{body}"), "__seekRead", "(r: Cursor): unknown", |_, out| out.push_str(&body))
     }
 
-    fn emit_seek_position(&mut self, position: Position) -> String {
-        let layout = &self.layouts[position.layout];
-        let scope = layout.scope;
-        let fields = members(layout.fields);
-        let header = bitmap(&fields);
-        let (id, build) = self.reserve(
+    fn emit_seek_position(&mut self, pos: Position) -> String {
+        let (scope, access) = (self.layouts[pos.layout].scope, Access::new(self.layouts[pos.layout].fields));
+        let header = bitmap(&access.fields);
+        self.define(
             Op::Skip,
             scope,
-            format!("seek-position:{}:{}", position.layout, position.index),
-        );
-        let f = format!("__seekPosition{id}");
-        if build {
-            let mut out = format!("function {f}(r: Cursor): number {{\n");
-            if header == 0 {
-                out.push_str("  const header = r.pos;\n");
-            } else {
-                self.use_symbol("takeBytes");
-                writeln!(out, "  const header = takeBytes(r, {header});").unwrap();
-            }
-            let prefix = &fields[..position.index];
-            let mut fixed = 0;
-            let mut width = 0;
-            for field in prefix {
-                if field.bit.is_some() {
-                    break;
-                }
-                if let Some((_, bytes)) = fixed_scalar(field.ty) {
-                    fixed += 1;
-                    width += bytes;
+            format!("seek-position:{}:{}", pos.layout, pos.index),
+            "__seekPosition",
+            "(r: Cursor): number",
+            |p, out| {
+                if header == 0 {
+                    out.push_str("  const header = r.pos;\n");
                 } else {
-                    break;
+                    p.use_symbol("takeBytes");
+                    put!(out, "  const header = takeBytes(r, {header});");
                 }
-            }
-            if width > 0 {
-                self.use_symbol("takeBytes");
-                writeln!(out, "  takeBytes(r, {width});").unwrap();
-            }
-            for field in &prefix[fixed..] {
-                self.skip_member(&mut out, 2, scope, field, false);
-            }
-            out.push_str("  return header;\n}\n");
-            self.functions[id] = out;
-        }
-        f
+                let fixed = access.offsets.len().min(pos.index);
+                let width = if fixed == access.offsets.len() { access.width } else { access.offsets[fixed] };
+                if width > 0 {
+                    p.use_symbol("takeBytes");
+                    put!(out, "  takeBytes(r, {width});");
+                }
+                for f in &access.fields[fixed..pos.index] {
+                    p.skip_member(out, 2, scope, f, false);
+                }
+                out.push_str("  return header;\n");
+            },
+        )
     }
 }

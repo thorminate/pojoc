@@ -1,13 +1,13 @@
 mod transport;
 
 use std::{
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use tokio::sync::broadcast;
 
-use transport::{Kind, Session, start};
+use transport::{Kind, Link, Session, start};
 
 mod pb {
     tonic::include_proto!("benchmark");
@@ -142,39 +142,50 @@ async fn main() -> Result<()> {
     let images =
         ["AAAA", "BBBB"].map(|text| format!("data:image/png;base64,{}", text.repeat(repetitions)));
     let buffered = std::env::var("BENCH_BUFFERED").as_deref() == Ok("1");
-    let mut peers = [
-        start(Kind::Prpc, buffered).await?,
-        start(Kind::Grpc, false).await?,
+    let links = [Arc::new(Link::default()), Arc::new(Link::default())];
+    let mut direct = [
+        start(Kind::Prpc, buffered, None).await?,
+        start(Kind::Grpc, false, None).await?,
+    ];
+    let mut proxied = [
+        start(Kind::Prpc, buffered, Some(links[0].clone())).await?,
+        start(Kind::Grpc, false, Some(links[1].clone())).await?,
     ];
     let mut report = serde_json::Map::new();
     for (workload, name) in ["settings", "drawing", "recovery"].into_iter().enumerate() {
-        let mut samples = [Vec::new(), Vec::new()];
-        for round in 0..=rounds {
-            for i in 0..2 {
-                let index = (i + round + start_order) % 2;
-                let (session, link) = &mut peers[index];
-                for _ in 0..if round == 0 { warmup } else { batch } {
-                    let before = link.bytes();
-                    let (duration, peer) = tokio::time::timeout(
-                        Duration::from_secs(5),
-                        session.run(workload, &images),
-                    )
-                    .await??;
-                    let after = link.bytes();
-                    if round > 0 {
-                        samples[index].push((
-                            duration.as_nanos(),
-                            peer.map(|x| x.as_nanos()),
-                            after.0 - before.0,
-                            after.1 - before.1,
-                        ));
+        let mut timings = [Vec::new(), Vec::new()];
+        let mut traffic = [Vec::new(), Vec::new()];
+        // Keep the proxy and its socket handoffs out of the latency measurements.
+        for (peers, counts) in [(&mut direct, None), (&mut proxied, Some(&links))] {
+            for round in 0..=rounds {
+                for i in 0..2 {
+                    let index = (i + round + start_order) % 2;
+                    let session = &mut peers[index];
+                    let link = counts.map(|links| &links[index]);
+                    for _ in 0..if round == 0 { warmup } else { batch } {
+                        let before = link.map(|link| link.bytes());
+                        let (duration, peer) = tokio::time::timeout(
+                            Duration::from_secs(5),
+                            session.run(workload, &images),
+                        )
+                        .await??;
+                        if round == 0 {
+                            continue;
+                        }
+                        if let Some((link, (up, down))) = link.zip(before) {
+                            let (after_up, after_down) = link.bytes();
+                            traffic[index].push((after_up - up, after_down - down));
+                        } else {
+                            timings[index].push((duration.as_nanos(), peer.map(|x| x.as_nanos())));
+                        }
                     }
                 }
             }
         }
         let mut results = serde_json::Map::new();
         for (index, transport) in ["prpc", "grpc"].into_iter().enumerate() {
-            let s = &samples[index];
+            let s = &timings[index];
+            let bytes = &traffic[index];
             let p50 = percentile(s.iter().map(|x| x.0).collect(), 50);
             let p95 = percentile(s.iter().map(|x| x.0).collect(), 95);
             let peer =
@@ -187,9 +198,9 @@ async fn main() -> Result<()> {
                     "p95Ns": p95,
                     "peerP50Ns": peer,
                     "bytes": {
-                        "up": percentile(s.iter().map(|x| x.2).collect(), 50),
-                        "down": percentile(s.iter().map(|x| x.3).collect(), 50),
-                        "total": percentile(s.iter().map(|x| x.2 + x.3).collect(), 50),
+                        "up": percentile(bytes.iter().map(|x| x.0).collect(), 50),
+                        "down": percentile(bytes.iter().map(|x| x.1).collect(), 50),
+                        "total": percentile(bytes.iter().map(|x| x.0 + x.1).collect(), 50),
                     },
                 }),
             );

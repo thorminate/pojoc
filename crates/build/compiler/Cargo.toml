@@ -10,7 +10,6 @@ description = "Shared schema analysis and code generation for Pojoc tooling"
 heck.workspace = true
 thiserror.workspace = true
 compact_str.workspace = true
-serde_json.workspace = true
 
 [features]
 serde = []
