@@ -1,119 +1,71 @@
-use crate::schema::error::*;
+use crate::schema::error::LexError;
 use crate::schema::span::Span;
 use compact_str::CompactString;
+use std::fmt;
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Keyword {
-    Schema,
-    Version,
-    Type,
-    Enum,
-    Union,
-    Bitset,
-    Fields,
-    Diff,
-    Extends,
-    Const,
-    Delta,
-    Lazy,
-    Intern,
-    Seekable,
-    True,
-    False,
-    Import,
-    As,
-}
-
-impl std::fmt::Display for Keyword {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            Keyword::Schema => write!(f, "schema"),
-            Keyword::Version => write!(f, "version"),
-            Keyword::Type => write!(f, "type"),
-            Keyword::Enum => write!(f, "enum"),
-            Keyword::Union => write!(f, "union"),
-            Keyword::Bitset => write!(f, "bitset"),
-            Keyword::Fields => write!(f, "fields"),
-            Keyword::Diff => write!(f, "diff"),
-            Keyword::Extends => write!(f, "extends"),
-            Keyword::Const => write!(f, "const"),
-            Keyword::Delta => write!(f, "delta"),
-            Keyword::Lazy => write!(f, "lazy"),
-            Keyword::Intern => write!(f, "intern"),
-            Keyword::Seekable => write!(f, "seekable"),
-            Keyword::True => write!(f, "true"),
-            Keyword::False => write!(f, "false"),
-            Keyword::Import => write!(f, "import"),
-            Keyword::As => write!(f, "as"),
+macro_rules! keywords {
+    ($($var:ident => $lit:literal),* $(,)?) => {
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum Keyword { $($var),* }
+        impl Keyword {
+            fn from_str(s: &str) -> Option<Self> { match s { $($lit => Some(Self::$var),)* _ => None } }
+            fn as_str(&self) -> &'static str { match self { $(Self::$var => $lit,)* } }
         }
+    };
+}
+keywords!(
+    Schema => "schema", Version => "version", Type => "type", Enum => "enum",
+    Union => "union", Bitset => "bitset", Fields => "fields", Diff => "diff",
+    Extends => "extends", Const => "const", Delta => "delta", Lazy => "lazy",
+    Intern => "intern", Seekable => "seekable", True => "true", False => "false",
+    Import => "import", As => "as",
+);
+impl fmt::Display for Keyword {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum Token {
-    IntLiteral(CompactString),
-    FloatLiteral(CompactString),
-    Identifier(CompactString),
-    StringLiteral(CompactString),
-    /// only `///` becomes a token; plain `//` is discarded like whitespace
-    DocComment(CompactString),
-    Keyword(Keyword),
-    Equals,
-    LBrace,
-    RBrace,
-    LBracket,
-    RBracket,
-    LParen,
-    RParen,
-    LAngle,
-    RAngle,
-    Colon,
-    ColonColon,
-    Arrow,
-    Plus,
-    Minus,
-    Tilde,
-    Comma,
-    At,
-    QuestionMark,
-    DotDot,
-    Eof,
-}
-
-impl std::fmt::Display for Token {
-    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self {
-            Token::IntLiteral(s) => write!(f, "{}", s),
-            Token::FloatLiteral(s) => write!(f, "{}", s),
-            Token::Identifier(s) => write!(f, "{}", s),
-            Token::StringLiteral(s) => write!(f, "{}", s),
-            Token::DocComment(s) => write!(f, "///{}", s),
-            Token::Keyword(k) => write!(f, "{}", k),
-            Token::Equals => write!(f, "="),
-            Token::LBrace => write!(f, "{{"),
-            Token::RBrace => write!(f, "}}"),
-            Token::LBracket => write!(f, "["),
-            Token::RBracket => write!(f, "]"),
-            Token::LParen => write!(f, "("),
-            Token::RParen => write!(f, ")"),
-            Token::LAngle => write!(f, "<"),
-            Token::RAngle => write!(f, ">"),
-            Token::Colon => write!(f, ":"),
-            Token::ColonColon => write!(f, "::"),
-            Token::Arrow => write!(f, "->"),
-            Token::Plus => write!(f, "+"),
-            Token::Minus => write!(f, "-"),
-            Token::Tilde => write!(f, "~"),
-            Token::Comma => write!(f, ","),
-            Token::At => write!(f, "@"),
-            Token::QuestionMark => write!(f, "?"),
-            Token::DotDot => write!(f, ".."),
-            Token::Eof => write!(f, "EOF"),
+macro_rules! define_tokens {
+    (single: [$($svar:ident => $sch:literal),* $(,)?], other: [$($ovar:ident => $olit:literal),* $(,)?] $(,)?) => {
+        #[derive(Debug, Clone, PartialEq)]
+        pub enum Token {
+            IntLiteral(CompactString),
+            FloatLiteral(CompactString),
+            Identifier(CompactString),
+            StringLiteral(CompactString),
+            DocComment(CompactString),
+            Keyword(Keyword),
+            $($svar,)*
+            $($ovar,)*
         }
-    }
+        impl Token {
+            fn from_single(c: char) -> Option<Self> {
+                match c { $($sch => Some(Self::$svar),)* _ => None }
+            }
+        }
+        impl fmt::Display for Token {
+            fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                match self {
+                    Self::IntLiteral(s) | Self::FloatLiteral(s) | Self::Identifier(s) | Self::StringLiteral(s) => f.write_str(s),
+                    Self::DocComment(s) => write!(f, "///{s}"),
+                    Self::Keyword(k) => write!(f, "{k}"),
+                    $(Self::$svar => write!(f, "{}", $sch),)*
+                    $(Self::$ovar => f.write_str($olit),)*
+                }
+            }
+        }
+    };
 }
+define_tokens!(
+    single: [
+        Equals => '=', LBrace => '{', RBrace => '}', LBracket => '[', RBracket => ']',
+        LParen => '(', RParen => ')', LAngle => '<', RAngle => '>', Plus => '+',
+        Tilde => '~', Comma => ',', At => '@', QuestionMark => '?',
+    ],
+    other: [Colon => ":", ColonColon => "::", Arrow => "->", Minus => "-", DotDot => "..", Eof => "EOF"],
+);
 
-/// line is tracked separately from span so error messages don't need the source text on hand
 #[derive(Debug, Clone)]
 pub struct SpannedToken {
     pub token: Token,
@@ -121,312 +73,128 @@ pub struct SpannedToken {
     pub line: u32,
 }
 
-pub struct Lexer {
-    input: Vec<char>,
+pub struct Lexer<'a> {
+    src: &'a str,
     pos: usize,
-    byte_pos: usize,
     pub line: u32,
 }
 
-impl Lexer {
-    pub fn new(input: &str) -> Self {
-        Lexer {
-            input: input.chars().collect(),
-            pos: 0,
-            byte_pos: 0,
-            line: 1,
-        }
+impl<'a> Lexer<'a> {
+    pub fn new(input: &'a str) -> Self {
+        Self { src: input, pos: 0, line: 1 }
     }
-
+    fn rest(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
     fn peek(&self) -> Option<char> {
-        self.input.get(self.pos).copied()
+        self.rest().chars().next()
     }
-
-    fn peek_next(&self) -> Option<char> {
-        self.input.get(self.pos + 1).copied()
+    fn eat(&mut self, c: char) -> bool {
+        (self.peek() == Some(c)).then(|| self.pos += c.len_utf8()).is_some()
     }
-
-    fn advance(&mut self) -> Option<char> {
-        let ch = self.input.get(self.pos).copied();
-        if let Some(c) = ch {
-            self.pos += 1;
-            self.byte_pos += c.len_utf8(); // chars can be multi-byte
+    fn read_while(&mut self, mut pred: impl FnMut(char) -> bool) -> &'a str {
+        let start = self.pos;
+        while let Some(c) = self.peek().filter(|&c| pred(c)) {
+            self.pos += c.len_utf8();
         }
-        ch
+        &self.src[start..self.pos]
+    }
+    fn at_doc(&self) -> bool {
+        let r = self.rest();
+        r.starts_with("///") && !r.starts_with("////")
     }
 
-    fn skip_whitespace_and_comments(&mut self) {
+    fn skip_ws(&mut self) {
         loop {
-            let mut skipped_space = false;
-            while let Some(c) = self.peek() {
+            let start = self.pos;
+            while let Some(c) = self.peek().filter(|c| c.is_whitespace()) {
                 if c == '\n' {
                     self.line += 1;
-                    self.advance();
-                    skipped_space = true;
-                } else if c.is_whitespace() {
-                    self.advance();
-                    skipped_space = true;
-                } else {
-                    break;
                 }
+                self.pos += c.len_utf8();
             }
-
-            if self.at_doc_comment() {
-                // let tokenize() read it as a real DocComment token
-                break;
-            }
-
-            if self.peek() == Some('/') && self.peek_next() == Some('/') {
-                self.advance();
-                self.advance();
-
-                while !matches!(self.peek(), Some('\n') | None) {
-                    self.advance();
-                }
-
-                if self.peek() == Some('\n') {
+            if !self.at_doc() && self.rest().starts_with("//") {
+                self.pos += 2;
+                self.read_while(|c| c != '\n');
+                if self.eat('\n') {
                     self.line += 1;
-                    self.advance();
                 }
-            } else if !skipped_space {
+            } else if self.pos == start {
                 break;
             }
         }
-    }
-
-    /// exactly three slashes; a fourth makes it a plain comment, matching rustdoc
-    fn at_doc_comment(&self) -> bool {
-        self.input.get(self.pos) == Some(&'/')
-            && self.input.get(self.pos + 1) == Some(&'/')
-            && self.input.get(self.pos + 2) == Some(&'/')
-            && self.input.get(self.pos + 3) != Some(&'/')
-    }
-
-    fn read_doc_comment(&mut self) -> Token {
-        self.advance();
-        self.advance();
-        self.advance();
-        if self.peek() == Some(' ') {
-            self.advance();
-        }
-        let mut s = CompactString::new("");
-        while !matches!(self.peek(), Some('\n') | None) {
-            s.push(self.advance().unwrap());
-        }
-        Token::DocComment(s)
-    }
-
-    fn read_ident_or_keyword(&mut self) -> Token {
-        let mut s = CompactString::new("");
-        while matches!(self.peek(), Some(c) if c.is_alphanumeric() || c == '_') {
-            s.push(self.advance().unwrap());
-        }
-        match s.as_str() {
-            "schema" => Token::Keyword(Keyword::Schema),
-            "version" => Token::Keyword(Keyword::Version),
-            "type" => Token::Keyword(Keyword::Type),
-            "enum" => Token::Keyword(Keyword::Enum),
-            "union" => Token::Keyword(Keyword::Union),
-            "bitset" => Token::Keyword(Keyword::Bitset),
-            "fields" => Token::Keyword(Keyword::Fields),
-            "diff" => Token::Keyword(Keyword::Diff),
-            "extends" => Token::Keyword(Keyword::Extends),
-            "const" => Token::Keyword(Keyword::Const),
-            "delta" => Token::Keyword(Keyword::Delta),
-            "lazy" => Token::Keyword(Keyword::Lazy),
-            "intern" => Token::Keyword(Keyword::Intern),
-            "seekable" => Token::Keyword(Keyword::Seekable),
-            "true" => Token::Keyword(Keyword::True),
-            "false" => Token::Keyword(Keyword::False),
-            "import" => Token::Keyword(Keyword::Import),
-            "as" => Token::Keyword(Keyword::As),
-            _ => Token::Identifier(s),
-        }
-    }
-
-    fn read_number(&mut self) -> Token {
-        let mut s = CompactString::new("");
-        let mut is_float = false;
-
-        while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
-            s.push(self.advance().unwrap());
-        }
-
-        if self.peek() == Some('.') {
-            is_float = true;
-            s.push(self.advance().unwrap());
-            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
-                s.push(self.advance().unwrap());
-            }
-        }
-
-        if matches!(self.peek(), Some('e') | Some('E')) {
-            is_float = true;
-            s.push(self.advance().unwrap());
-
-            if matches!(self.peek(), Some('+') | Some('-')) {
-                s.push(self.advance().unwrap());
-            }
-
-            while matches!(self.peek(), Some(c) if c.is_ascii_digit()) {
-                s.push(self.advance().unwrap());
-            }
-        }
-
-        if is_float {
-            Token::FloatLiteral(s)
-        } else {
-            Token::IntLiteral(s)
-        }
-    }
-
-    fn read_string_lit(&mut self) -> Result<Token, LexError> {
-        let start_byte = self.byte_pos;
-        let start_line = self.line;
-        self.advance();
-        let mut s = CompactString::new("");
-        loop {
-            match self.advance() {
-                Some('"') => break,
-                Some(c) => s.push(c),
-                None => {
-                    return Err(LexError::UnexpectedChar {
-                        ch: '"',
-                        span: Span::new(start_byte, self.byte_pos),
-                        line: start_line,
-                    });
-                }
-            }
-        }
-        Ok(Token::StringLiteral(s))
     }
 
     pub fn tokenize(&mut self) -> Result<Vec<SpannedToken>, LexError> {
         let mut tokens = Vec::new();
         loop {
-            self.skip_whitespace_and_comments();
-            let start_byte = self.byte_pos;
-            let start_line = self.line;
-
-            match self.peek() {
-                None => {
-                    tokens.push(SpannedToken {
-                        token: Token::Eof,
-                        span: Span::new(start_byte, start_byte),
-                        line: start_line,
-                    });
-                    break;
+            self.skip_ws();
+            let (start, line) = (self.pos, self.line);
+            let Some(c) = self.peek() else {
+                tokens.push(SpannedToken { token: Token::Eof, span: Span::new(start, start), line });
+                return Ok(tokens);
+            };
+            let token = if let Some(tok) = Token::from_single(c) {
+                self.pos += 1;
+                tok
+            } else {
+                match c {
+                    ':' => {
+                        self.pos += 1;
+                        if self.eat(':') { Token::ColonColon } else { Token::Colon }
+                    }
+                    '-' => {
+                        self.pos += 1;
+                        if self.eat('>') { Token::Arrow } else { Token::Minus }
+                    }
+                    '.' => {
+                        self.pos += 1;
+                        if self.eat('.') {
+                            Token::DotDot
+                        } else {
+                            return Err(LexError::UnexpectedChar { ch: '.', span: Span::new(start, self.pos), line });
+                        }
+                    }
+                    '"' => {
+                        self.pos += 1;
+                        let s = self.read_while(|c| c != '"');
+                        if !self.eat('"') {
+                            return Err(LexError::UnexpectedChar { ch: '"', span: Span::new(start, self.pos), line });
+                        }
+                        Token::StringLiteral(CompactString::from(s))
+                    }
+                    '/' if self.at_doc() => {
+                        self.pos += 3;
+                        self.eat(' ');
+                        Token::DocComment(CompactString::from(self.read_while(|c| c != '\n')))
+                    }
+                    c if c.is_alphabetic() || c == '_' => {
+                        let s = self.read_while(|c| c.is_alphanumeric() || c == '_');
+                        Keyword::from_str(s).map_or_else(|| Token::Identifier(s.into()), Token::Keyword)
+                    }
+                    c if c.is_ascii_digit() => {
+                        self.read_while(|c| c.is_ascii_digit());
+                        let mut flt = self.eat('.');
+                        if flt {
+                            self.read_while(|c| c.is_ascii_digit());
+                        }
+                        if matches!(self.peek(), Some('e' | 'E')) {
+                            flt = true;
+                            self.pos += 1;
+                            if matches!(self.peek(), Some('+' | '-')) {
+                                self.pos += 1;
+                            }
+                            self.read_while(|c| c.is_ascii_digit());
+                        }
+                        let s = CompactString::from(&self.src[start..self.pos]);
+                        if flt { Token::FloatLiteral(s) } else { Token::IntLiteral(s) }
+                    }
+                    c => {
+                        return Err(LexError::UnexpectedChar { ch: c, span: Span::new(start, start + c.len_utf8()), line });
+                    }
                 }
-                Some(c) => {
-                    let tok = match c {
-                        '{' => {
-                            self.advance();
-                            Token::LBrace
-                        }
-                        '}' => {
-                            self.advance();
-                            Token::RBrace
-                        }
-                        '[' => {
-                            self.advance();
-                            Token::LBracket
-                        }
-                        ']' => {
-                            self.advance();
-                            Token::RBracket
-                        }
-                        '(' => {
-                            self.advance();
-                            Token::LParen
-                        }
-                        ')' => {
-                            self.advance();
-                            Token::RParen
-                        }
-                        '<' => {
-                            self.advance();
-                            Token::LAngle
-                        }
-                        '>' => {
-                            self.advance();
-                            Token::RAngle
-                        }
-                        ':' => {
-                            self.advance();
-                            if self.peek() == Some(':') {
-                                self.advance();
-                                Token::ColonColon
-                            } else {
-                                Token::Colon
-                            }
-                        }
-                        '+' => {
-                            self.advance();
-                            Token::Plus
-                        }
-                        '~' => {
-                            self.advance();
-                            Token::Tilde
-                        }
-                        '=' => {
-                            self.advance();
-                            Token::Equals
-                        }
-                        '"' => self.read_string_lit()?,
-                        ',' => {
-                            self.advance();
-                            Token::Comma
-                        }
-                        '-' => {
-                            self.advance();
-                            if self.peek() == Some('>') {
-                                self.advance();
-                                Token::Arrow
-                            } else {
-                                Token::Minus
-                            }
-                        }
-                        '@' => {
-                            self.advance();
-                            Token::At
-                        }
-                        '?' => {
-                            self.advance();
-                            Token::QuestionMark
-                        }
-                        '.' => {
-                            self.advance();
-                            if self.peek() == Some('.') {
-                                self.advance();
-                                Token::DotDot
-                            } else {
-                                return Err(LexError::UnexpectedChar {
-                                    ch: '.',
-                                    span: Span::new(start_byte, self.byte_pos),
-                                    line: start_line,
-                                });
-                            }
-                        }
-                        '/' if self.at_doc_comment() => self.read_doc_comment(),
-                        c if c.is_alphabetic() || c == '_' => self.read_ident_or_keyword(),
-                        c if c.is_ascii_digit() => self.read_number(),
-                        c => {
-                            return Err(LexError::UnexpectedChar {
-                                ch: c,
-                                span: Span::new(start_byte, start_byte + c.len_utf8()),
-                                line: start_line,
-                            });
-                        }
-                    };
-
-                    tokens.push(SpannedToken {
-                        token: tok,
-                        span: Span::new(start_byte, self.byte_pos),
-                        line: start_line,
-                    });
-                }
-            }
+            };
+            tokens.push(SpannedToken { token, span: Span::new(start, self.pos), line });
         }
-        Ok(tokens)
     }
 }

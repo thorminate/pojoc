@@ -1,0 +1,427 @@
+syntax = "proto3";
+
+package edgecompact;
+
+// Compact Protobuf schema conveying the exact same logical information as Edge v8
+// and Player v6:
+// - Frequently populated fields assigned 1-byte tags (1..15)
+// - Optimal wire types (fixed32/sfixed32/fixed64/sfixed64 for high-bit values,
+//   sint32/sint64/uint32/uint64 for small/signed values, bytes for 8-bit arrays,
+//   uint32 bitmasks for bitsets)
+// - Single-field wrapper messages flattened (FlagBox, StringValue, Bounded, UnionWidth)
+// - Fixed-arity arrays omit all-default / trim trailing defaults (re-padded on decode)
+message Edge {
+  // 1..15: 1-byte tags for the highest-frequency / largest fields
+  repeated sint32 delta_positions = 1;
+  repeated float plain_f32_arr = 2;
+  repeated uint32 packed_varints = 3;
+  repeated string interned_tags = 4;
+  Player updated_imported_player = 5;
+  MiddleLayer root_struct = 6;
+  Payload action = 7;
+  Payload final_action = 8;
+  repeated Payload action_log = 9;
+  EdgeSeekTransform transform = 10;
+  DeepComplexWrapper ultimate_boss_structure = 11;
+  map<string, I32List> lazy_sensor_dump = 12;
+  map<string, string> basic_map = 13;
+  map<string, Payload> control_map = 14;
+  repeated SensorFrame sensor_log = 15;
+
+  // 16..96: remaining fields
+  sint64 u8_to_i64 = 16;
+  float i64_to_f32 = 17;
+  sfixed64 i64_min = 18;
+  fixed32 varint32_max = 19;
+  uint64 varint64_min = 20;
+  float f32_nan = 21;
+  float f32_inf = 22;
+  double f64_neg_inf = 23;
+  optional string nullified_str = 24;
+  string spaces_str = 25;
+  bytes fixed_str_min = 26;
+  uint32 constrained_count = 27;
+  repeated string constrained_tags = 28;
+  string constrained_label = 29;
+  repeated string empty_arr = 30;
+  repeated sint32 fixed_arr_empty = 31;
+  map<sint32, uint32> array_to_map = 32;
+  repeated sfixed64 delta_i64_seq = 33;
+  repeated uint64 delta_u64_seq = 34;
+  repeated uint32 delta_u16_seq = 35;
+  bytes delta_i8_seq = 36;
+  repeated uint32 delta_single = 37;
+  bytes delta_fixed_u8 = 38;
+  repeated sint32 delta_fixed_empty = 39;
+  repeated sfixed32 legacy_positions = 40;
+  bytes plain_u8_arr = 41;
+  bytes plain_i8_arr = 42;
+  BoxI32 generic_box = 43;
+  PairI32String generic_pair = 44;
+  TripleI32StringBool generic_triple = 45;
+  bool generic_flag_box = 46;
+  repeated BlobEntry lazy_annotated_blob = 47;
+  NestedLeaf lazy_leaf = 48;
+  NumericBounds bounds_enum = 49;
+  Payload deferred_action = 50;
+  float angle_deg_v2 = 51;
+  float normalized_v5 = 52;
+  float vfloat_256_steps = 53;
+  float vfloat_257_steps = 54;
+  repeated float vfloat_arr = 55;
+  repeated float fixed_vfloat_arr = 56;
+  uint64 newly_added_optional = 57;
+  repeated uint32 u32_delta_seq = 58;
+  I64List lazy_delta_log = 59;
+  float heal_radius = 60;
+  repeated IntFloatEntry fixed_map_empty = 61;
+  repeated StringI64Entry fixed_map_populated = 62;
+  map<string, IntBoolMapList> nested_map = 63;
+  string generic_mono_v3 = 64;
+  repeated StringI64ListEntry delta_value_map = 65;
+  ControlSignal control = 66;
+  map<string, float> vfloat_map = 67;
+  optional uint32 opt_u8 = 68;
+  optional sint32 opt_i16 = 69;
+  optional uint32 opt_u32 = 70;
+  optional sint64 opt_i64 = 71;
+  optional float opt_f32 = 72;
+  optional double opt_f64 = 73;
+  optional bool opt_bool = 74;
+  optional bytes opt_fixed_str = 75;
+  optional uint32 opt_bitset = 76;
+  uint32 system_perms = 77;
+  fixed32 legacy_hw_flags = 78;
+  I32List opt_delta_arr = 79;
+  DuoStringI32 generic_duo_v4 = 80;
+  repeated ControlSignal control_log = 81;
+  ControlSignal lazy_pending_signal = 82;
+  optional float opt_vfloat = 83;
+  string generic_mono_v5 = 84;
+  StringList lazy_audit_log = 85;
+  string interned_label = 86;
+  LinkedNode linked_list = 87;
+  fixed32 seek_tag = 88;
+  string seek_name = 89;
+  optional string seek_note = 90;
+  optional bytes seek_blob = 91;
+  string seek_label = 92;
+  EdgeTree tree = 93;
+  EdgePing ping = 94;
+  string interned_generic = 95;
+  WidthUnion union_width_probe = 96;
+}
+
+enum NumericBounds {
+  UNKNOWN = 0;
+  RESET_ZERO = 1;
+  MAX_U8 = 2;
+  MIN_I64 = 3;
+  MAX_I64 = 4;
+  EXTRA_VARIANT = 5;
+}
+
+message Player {
+  enum Status {
+    STATUS_UNKNOWN = 0;
+    ALIVE = 1;
+    DEAD = 2;
+    DOWNED = 3;
+    DISQUALIFIED = 4;
+    SPECTATING = 5;
+  }
+
+  enum Class {
+    CLASS_UNKNOWN = 0;
+    WARRIOR = 1;
+    MAGE = 2;
+    ASSASSIN = 3;
+    NECROMANCER = 4;
+    PALADIN = 5;
+  }
+
+  enum Region {
+    REGION_UNKNOWN = 0;
+    NORTH = 1;
+    SOUTH = 2;
+    EAST = 3;
+    WEST = 4;
+    CENTRAL = 5;
+    VOID = 6;
+  }
+
+  // 1..15: fields populated in player-6.bin and edge-populated
+  double player_id = 1;
+  float level = 2;
+  string callsign = 3;
+  Stats stats = 4;
+  bytes session_token = 5;
+  bytes status_code = 6;
+  bytes guild_tag = 7;
+  repeated uint32 achievement_ids = 8;
+  Status status = 9;
+  Class class = 10;
+  Region region = 11;
+  repeated string inventory = 12;
+  repeated string hotbar = 13;
+  repeated StringI32Entry loadout = 14;
+  repeated uint32 party_members = 15;
+
+  // 16..27
+  repeated float coordinates = 16;
+  Vector3 position = 17;
+  repeated sint32 kill_death = 18;
+  repeated string tags = 19;
+  Transform transform = 20;
+  repeated string recent_zones = 21;
+  repeated float velocity = 22;
+  bool is_nauseous = 23;
+  repeated float spawn_point = 24;
+  uint32 active_perks = 25;
+  uint32 account_flags = 26;
+  repeated float last_position = 27;
+}
+
+message Stats {
+  sint32 strength = 1;
+  sint32 agility = 2;
+  sint32 intelligence = 3;
+  sint32 endurance = 4;
+  sint32 charisma = 5;
+  float resistance = 6;
+}
+
+message Vector3 {
+  float x = 1;
+  float y = 2;
+  float z = 3;
+  float w = 4;
+}
+
+message AABB {
+  float min_x = 1;
+  float min_y = 2;
+  float max_x = 3;
+  float max_y = 4;
+}
+
+message Transform {
+  Vector3 position = 1;
+  AABB bounds = 2;
+}
+
+message NestedLeaf {
+  string leaf_val = 1;
+  sint32 leaf_numeric = 2;
+  float leaf_rotation = 3;
+}
+
+message MiddleLayer {
+  NestedLeaf leaf = 1;
+  repeated NestedLeaf leaf_arr = 2;
+  NestedLeaf leaf_opt = 3;
+  float weight = 4;
+  NestedLeaf secondary_leaf = 5;
+}
+
+message BoxI32 {
+  sint32 value = 1;
+  string label = 2;
+}
+
+message PairI32String {
+  sint32 first = 1;
+  string second = 2;
+}
+
+message TripleI32StringBool {
+  sint32 first = 1;
+  string second = 2;
+  bool third = 3;
+}
+
+message DuoStringI32 {
+  string value = 1;
+  optional sint32 secondary = 2;
+}
+
+message UnknownVariant {
+  uint32 discriminant = 1;
+  bytes data = 2;
+}
+
+message Payload {
+  oneof kind {
+    UnknownVariant unknown = 1;
+    Move move = 2;
+    Attack attack = 3;
+    Heal heal = 4;
+    Despawn despawn = 5;
+    string message = 6;
+    uint32 bounded = 7;
+    uint32 bounded_struct = 8;
+    Rich rich = 9;
+  }
+}
+
+message Move {
+  sint32 dx = 1;
+  sint32 dy = 2;
+}
+
+message Attack {
+  uint32 target_id = 1;
+  float damage = 2;
+  float knockback = 3;
+}
+
+message Heal {
+  uint32 target_id = 1;
+  float amount = 2;
+  bool overheal = 3;
+  float splash_radius = 4;
+}
+
+message Despawn {
+  uint32 entity_id = 1;
+}
+
+message Rich {
+  string note = 1;
+  bytes blob = 2;
+}
+
+message ControlSignal {
+  oneof kind {
+    UnknownVariant unknown = 1;
+    Ping ping = 2;
+    Pong pong = 3;
+    Disconnect disconnect = 4;
+  }
+}
+
+message Ping {}
+
+message Pong {
+  uint32 latency_ms = 1;
+}
+
+message Disconnect {
+  uint32 reason_code = 1;
+}
+
+message SensorFrame {
+  repeated sint32 readings = 1;
+  repeated uint64 sample_ids = 2;
+  float calibration = 3;
+}
+
+message I32List {
+  repeated sint32 values = 1;
+}
+
+message I64List {
+  repeated sint64 values = 1;
+}
+
+message StringList {
+  repeated string values = 1;
+}
+
+message IntBoolMap {
+  map<sint32, bool> values = 1;
+}
+
+message IntBoolMapList {
+  repeated IntBoolMap values = 1;
+}
+
+message BlobEntry {
+  fixed64 id = 1;
+  bytes data = 2;
+}
+
+message IntFloatEntry {
+  sint32 key = 1;
+  float value = 2;
+}
+
+message StringI64Entry {
+  string key = 1;
+  sint64 value = 2;
+}
+
+message StringI64ListEntry {
+  string key = 1;
+  repeated sint64 value = 2;
+}
+
+message StringI32Entry {
+  string key = 1;
+  sint32 value = 2;
+}
+
+message NullableIntEntry {
+  string key = 1;
+  optional sint32 value = 2;
+}
+
+message MatrixCell {
+  repeated NullableIntEntry labels = 1;
+  optional bytes text = 2;
+}
+
+message MatrixRow {
+  repeated MatrixCell values = 1;
+}
+
+message DeepComplexWrapper {
+  repeated MatrixRow matrix = 1;
+  repeated sint64 frame_deltas = 2;
+  float scale = 3;
+}
+
+message LinkedNode {
+  sint32 value = 1;
+  LinkedNode next = 2;
+}
+
+message EdgeSeekPoint {
+  fixed32 x = 1;
+  string label = 2;
+  optional string prefix = 3;
+}
+
+message EdgeSeekTransform {
+  string description = 1;
+  EdgeSeekPoint position = 2;
+  bytes tail = 3;
+}
+
+message EdgeTree {
+  sint32 value = 1;
+  EdgeTree left = 2;
+  EdgeTree right = 3;
+}
+
+message EdgePing {
+  sint32 count = 1;
+  EdgePong other = 2;
+}
+
+message EdgePong {
+  sint32 count = 1;
+  EdgePing other = 2;
+}
+
+message WidthUnion {
+  oneof kind {
+    WidthValue known = 1;
+    UnknownVariant unknown = 2;
+  }
+}
+
+message WidthValue {
+  uint32 variant = 1;
+  sint32 value = 2;
+}

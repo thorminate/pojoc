@@ -37,73 +37,35 @@ pub(super) struct UnionVariantPlan {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum WireType {
     Primitive(&'static str),
-    Record {
-        wire: String,
-        current: String,
-    },
-    Enum {
-        width: u8,
-        valid: Vec<u32>,
-        max: u32,
-    },
-    Bits {
-        wire_width: usize,
-        current_width: usize,
-    },
-    Union {
-        width: u8,
-        wire_variants: Vec<UnionVariantPlan>,
-        current_variants: Vec<UnionVariantPlan>,
-    },
-    Array {
-        item: Box<WireType>,
-        count: Option<usize>,
-    },
-    Delta {
-        item: Box<WireType>,
-        count: Option<usize>,
-    },
+    Record { wire: String, current: String },
+    Enum { width: u8, valid: Vec<u32>, max: u32 },
+    Bits { wire_width: usize, current_width: usize },
+    Union { width: u8, wire_variants: Vec<UnionVariantPlan>, current_variants: Vec<UnionVariantPlan> },
+    Array { item: Box<WireType>, count: Option<usize> },
+    Delta { item: Box<WireType>, count: Option<usize> },
     Bytes(usize),
-    Map {
-        key: Box<WireType>,
-        value: Box<WireType>,
-        count: Option<usize>,
-    },
+    Map { key: Box<WireType>, value: Box<WireType>, count: Option<usize> },
     Tuple(Vec<WireType>),
-    VFloat {
-        min: f64,
-        step: f64,
-        width: usize,
-    },
+    VFloat { min: f64, step: f64, width: usize },
     Optional(Box<WireType>),
     Boxed(Box<WireType>),
-    Constraint {
-        inner: Box<WireType>,
-        min: Option<f64>,
-        max: Option<f64>,
-    },
-    Import {
-        alias: String,
-        version: u64,
-    },
+    Constraint { inner: Box<WireType>, min: Option<f64>, max: Option<f64> },
+    Import { alias: String, version: u64 },
 }
 
 impl WireType {
     pub(super) fn as_primitive(&self) -> Option<&'static str> {
         match self {
-            Self::Primitive(name) => Some(name),
+            Self::Primitive(n) => Some(n),
             _ => None,
         }
     }
-
     pub(super) fn is_primitive(&self, name: &str) -> bool {
-        matches!(self, Self::Primitive(p) if *p == name)
+        self.as_primitive() == Some(name)
     }
-
     pub(super) fn is_optional(&self) -> bool {
         matches!(self, Self::Optional(_))
     }
-
     pub(super) fn unwrap_constraints(&self) -> &Self {
         let mut ty = self;
         while let Self::Constraint { inner, .. } = ty {
@@ -111,7 +73,6 @@ impl WireType {
         }
         ty
     }
-
     pub(super) fn unwrap_wrappers(&self) -> &Self {
         let mut ty = self;
         while let Self::Optional(inner) | Self::Boxed(inner) | Self::Constraint { inner, .. } = ty {
@@ -134,20 +95,12 @@ pub(super) enum TsDefault {
     Repeat(Box<TsDefault>),
 }
 
-pub(super) fn js_float(value: f64) -> String {
-    format!("{value:?}").replace("e+", "e")
+pub(super) fn js_float(v: f64) -> String {
+    format!("{v:?}").replace("e+", "e")
 }
-
-pub(super) fn js_option_usize(value: Option<usize>) -> String {
-    match value {
-        Some(n) => n.to_string(),
-        None => "null".to_owned(),
-    }
+pub(super) fn js_option_usize(v: Option<usize>) -> String {
+    v.map_or_else(|| "null".into(), |n| n.to_string())
 }
-
-pub(super) fn js_option_f64(value: Option<f64>) -> String {
-    match value {
-        Some(n) => js_float(n),
-        None => "null".to_owned(),
-    }
+pub(super) fn js_option_f64(v: Option<f64>) -> String {
+    v.map_or_else(|| "null".into(), js_float)
 }

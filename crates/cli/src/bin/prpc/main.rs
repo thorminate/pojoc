@@ -49,35 +49,22 @@ impl Target {
     }
 
     fn compile(self, path: &Path) -> Result<String> {
-        let schema = ImportOrchestrator::new()
-            .resolve_root(path)
-            .map_err(|error| error.render(path))?;
+        let schema = ImportOrchestrator::new().resolve_root(path).map_err(|error| error.render(path))?;
         for (warning, path) in schema.warnings_recursive(path) {
             eprint!("{}", warning.render(path));
         }
         match self {
-            Self::Rust => Ok(generate_with_options(
-                &schema,
-                RustOptions { emit_serde: false },
-            )),
+            Self::Rust => Ok(generate_with_options(&schema, RustOptions { emit_serde: false })),
             Self::Typescript => Ok(typescript::generate_with_options(
                 &schema,
-                typescript::GenerationOptions {
-                    standalone: true,
-                    runtime: typescript::RuntimeProfile::Portable,
-                    compact: false,
-                },
+                typescript::GenerationOptions { standalone: true, runtime: typescript::RuntimeProfile::Portable, compact: false },
             )?),
         }
     }
 }
 
 fn main() -> ExitCode {
-    let Command::Generate {
-        out_dir,
-        target,
-        inputs,
-    } = Cli::parse().command;
+    let Command::Generate { out_dir, target, inputs } = Cli::parse().command;
     match generate_inputs(&out_dir, target, &inputs) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -90,10 +77,7 @@ fn main() -> ExitCode {
 fn input_paths(inputs: &[PathBuf]) -> Result<BTreeSet<PathBuf>> {
     let mut paths = BTreeSet::new();
     let mut add = |path: PathBuf| -> Result<()> {
-        if matches!(
-            path.extension().and_then(|ext| ext.to_str()),
-            Some("pojoc" | "prpc")
-        ) {
+        if matches!(path.extension().and_then(|ext| ext.to_str()), Some("pojoc" | "prpc")) {
             if !path.exists() {
                 return Err(format!("Schema file does not exist: {}", path.display()).into());
             }
@@ -106,10 +90,7 @@ fn input_paths(inputs: &[PathBuf]) -> Result<BTreeSet<PathBuf>> {
     for input in inputs {
         match input.to_str() {
             Some(pattern) if !input.exists() && pattern.contains(['*', '?', '[']) => {
-                let options = glob::MatchOptions {
-                    require_literal_leading_dot: true,
-                    ..Default::default()
-                };
+                let options = glob::MatchOptions { require_literal_leading_dot: true, ..Default::default() };
                 for path in glob::glob_with(pattern, options)? {
                     add(path?)?;
                 }
@@ -137,11 +118,7 @@ fn generate_inputs(out: &Path, target: Target, inputs: &[PathBuf]) -> Result<()>
             generate_service(path, out, target)?;
         } else {
             let code = target.compile(path)?;
-            write(
-                &out.join(path.file_name().unwrap())
-                    .with_extension(target.extension()),
-                code,
-            )?;
+            write(&out.join(path.file_name().unwrap()).with_extension(target.extension()), code)?;
         }
     }
     Ok(())
@@ -149,13 +126,11 @@ fn generate_inputs(out: &Path, target: Target, inputs: &[PathBuf]) -> Result<()>
 
 fn write(path: &Path, code: String) -> Result<()> {
     fs::create_dir_all(path.parent().unwrap())?;
-    fs::write(path, code)
-        .map_err(|error| format!("Could not write {}: {error}", path.display()).into())
+    fs::write(path, code).map_err(|error| format!("Could not write {}: {error}", path.display()).into())
 }
 
 fn generate_service(file: &Path, out: &Path, target: Target) -> Result<()> {
-    let source = fs::read_to_string(file)
-        .map_err(|error| format!("Could not read {}: {error}", file.display()))?;
+    let source = fs::read_to_string(file).map_err(|error| format!("Could not read {}: {error}", file.display()))?;
     let service = service::parse(file, &source)?;
     let scratch = tempfile::tempdir()?;
     let inline = service
@@ -171,16 +146,8 @@ fn generate_service(file: &Path, out: &Path, target: Target) -> Result<()> {
         }
     }
     let mut seen = HashSet::new();
-    let codecs: Vec<_> = service
-        .methods
-        .iter()
-        .flat_map(|m| [m.request, m.response])
-        .filter(|name| seen.insert(*name))
-        .collect();
-    let stem = file
-        .file_stem()
-        .and_then(|stem| stem.to_str())
-        .ok_or("Expected a UTF-8 service filename")?;
+    let codecs: Vec<_> = service.methods.iter().flat_map(|m| [m.request, m.response]).filter(|name| seen.insert(*name)).collect();
+    let stem = file.file_stem().and_then(|stem| stem.to_str()).ok_or("Expected a UTF-8 service filename")?;
     let directory = format!("{stem}.codecs");
     let code = match target {
         Target::Rust => rust::render(&service, &codecs, &directory)?,
@@ -195,40 +162,22 @@ fn generate_service(file: &Path, out: &Path, target: Target) -> Result<()> {
         compiled.push(target.compile(&path)?);
     }
     for (index, codec) in compiled.into_iter().enumerate() {
-        write(
-            &out.join(&directory)
-                .join(format!("codec{index}.{}", target.extension())),
-            codec,
-        )?;
+        write(&out.join(&directory).join(format!("codec{index}.{}", target.extension())), codec)?;
     }
     write(&out.join(format!("{stem}.{}", target.extension())), code)
 }
 
 fn render_typescript(service: &service::Service<'_>, codecs: &[&str], directory: &str) -> String {
     let quote = |value: &str| serde_json::to_string(value).unwrap();
-    let mut out =
-        String::from("import { defineService, pojocCodec, unary } from \"@pojoc/prpc\";\n");
+    let mut out = String::from("import { defineService, pojocCodec, unary } from \"@pojoc/prpc\";\n");
     for index in 0..codecs.len() {
         let file = quote(&format!("./{directory}/codec{index}.ts"));
         writeln!(out, "import * as codec{index} from {file};").unwrap();
     }
-    writeln!(
-        out,
-        "\nconst service = defineService({}, {{",
-        quote(&service.path)
-    )
-    .unwrap();
-    let bindings: std::collections::HashMap<_, _> = codecs
-        .iter()
-        .enumerate()
-        .map(|(i, name)| (*name, i))
-        .collect();
+    writeln!(out, "\nconst service = defineService({}, {{", quote(&service.path)).unwrap();
+    let bindings: std::collections::HashMap<_, _> = codecs.iter().enumerate().map(|(i, name)| (*name, i)).collect();
     for method in &service.methods {
-        let options = if method.http_get {
-            ", { httpGet: true }"
-        } else {
-            ""
-        };
+        let options = if method.http_get { ", { httpGet: true }" } else { "" };
         writeln!(
             out,
             "  [{}]: unary(pojocCodec(codec{}), pojocCodec(codec{}), {}{options}),",

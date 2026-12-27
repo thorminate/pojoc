@@ -1,0 +1,21 @@
+syntax = "proto3";
+
+message PlayerSmall {
+  fixed32 id = 1;
+  string name = 2;
+}
+
+message PlayerSmallSeq {
+  uint32 id = 1;
+  string name = 2;
+}
+
+message BatchCompact {
+  repeated fixed32 ids = 1;
+  repeated string names = 2;
+}
+
+message BatchCompactSeq {
+  repeated uint32 ids = 1;
+  repeated string names = 2;
+}

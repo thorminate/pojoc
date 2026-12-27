@@ -1,1645 +1,770 @@
 use crate::schema::ast::*;
 use crate::schema::error::*;
-use crate::schema::lexer::{Keyword, SpannedToken, Token};
+use crate::schema::ir::ir_types::DefaultValue;
+use crate::schema::lexer::{Keyword as K, SpannedToken, Token as T};
 use crate::schema::span::Span;
 use std::collections::{HashMap, HashSet};
+
+type DeclarationHead = (Vec<String>, Span, u32, String, Option<ExtendsAst>);
+type FloatParams = (Option<f64>, Option<f64>, Option<f64>);
 
 pub struct Parser {
     tokens: Vec<SpannedToken>,
     pos: usize,
 }
 
+enum FieldEntry {
+    Field(FieldAst),
+    Const(ConstFieldAst),
+}
+
 impl Parser {
     pub fn new(tokens: Vec<SpannedToken>) -> Self {
-        Parser { tokens, pos: 0 }
+        Self { tokens, pos: 0 }
     }
-
-    fn peek(&self) -> &Token {
-        self.tokens
-            .get(self.pos)
-            .map(|t| &t.token)
-            .unwrap_or(&Token::Eof)
+    fn peek(&self) -> &T {
+        self.peek_ahead(0)
     }
-
-    fn peek_ahead(&self, n: usize) -> &Token {
-        self.tokens
-            .get(self.pos + n)
-            .map(|t| &t.token)
-            .unwrap_or(&Token::Eof)
+    fn peek_ahead(&self, n: usize) -> &T {
+        self.tokens.get(self.pos + n).map_or(&T::Eof, |t| &t.token)
     }
-
-    fn current_line(&self) -> u32 {
-        self.tokens.get(self.pos).map(|t| t.line).unwrap_or(0)
+    fn line(&self) -> u32 {
+        self.tokens.get(self.pos).map_or(0, |t| t.line)
     }
-
-    fn current_span(&self) -> Span {
-        self.tokens
-            .get(self.pos)
-            .map(|t| t.span)
-            .or_else(|| self.tokens.last().map(|t| t.span))
-            .unwrap_or(Span::new(0, 0))
+    fn span(&self) -> Span {
+        self.tokens.get(self.pos).or_else(|| self.tokens.last()).map_or(Span::new(0, 0), |t| t.span)
     }
-
-    fn last_consumed_span(&self) -> Span {
-        self.tokens
-            .get(self.pos.saturating_sub(1))
-            .map(|t| t.span)
-            .unwrap_or_else(|| self.current_span())
+    fn last_span(&self) -> Span {
+        self.tokens.get(self.pos.saturating_sub(1)).map_or_else(|| self.span(), |t| t.span)
     }
-
-    /// call before advancing, so errors point at the offending token, not the next one
     fn here(&self) -> (Span, u32) {
-        (self.current_span(), self.current_line())
+        (self.span(), self.line())
+    }
+    fn spanned(&self, start: Span) -> Span {
+        start.join(self.last_span())
     }
 
-    fn advance(&mut self) -> Token {
-        let tok = self
-            .tokens
-            .get(self.pos)
-            .map(|t| t.token.clone())
-            .unwrap_or(Token::Eof);
-        if !matches!(tok, Token::Eof) {
+    fn advance(&mut self) -> T {
+        let tok = self.peek().clone();
+        if !matches!(tok, T::Eof) {
             self.pos += 1;
         }
         tok
     }
-
-    fn advance_spanned(&mut self) -> (Token, Span, u32) {
-        let (span, line) = self.here();
-        (self.advance(), span, line)
+    fn next_spanned(&mut self) -> (T, Span, u32) {
+        let (s, l) = self.here();
+        (self.advance(), s, l)
+    }
+    fn eat(&mut self, tok: T) -> bool {
+        (*self.peek() == tok).then(|| self.advance()).is_some()
+    }
+    fn eat_kw(&mut self, kw: K) -> bool {
+        self.eat(T::Keyword(kw))
     }
 
-    fn err_unexpected_at(
-        &self,
-        got: Token,
-        expected: impl Into<String>,
-        span: Span,
-        line: u32,
-    ) -> ParseError {
-        ParseError::UnexpectedToken {
-            got,
-            expected: expected.into(),
-            span,
-            line,
-        }
+    fn err_ua(&self, got: T, exp: impl Into<String>, span: Span, line: u32) -> ParseError {
+        ParseError::UnexpectedToken { got, expected: exp.into(), span, line }
+    }
+    fn err_ia(&self, msg: impl Into<String>, span: Span, line: u32) -> ParseError {
+        ParseError::InvalidSyntax { message: msg.into(), span, line }
+    }
+    fn err_u(&self, got: T, exp: impl Into<String>) -> ParseError {
+        self.err_ua(got, exp, self.span(), self.line())
+    }
+    fn err_i(&self, msg: impl Into<String>) -> ParseError {
+        self.err_ia(msg, self.span(), self.line())
     }
 
-    fn err_invalid_at(&self, message: impl Into<String>, span: Span, line: u32) -> ParseError {
-        ParseError::InvalidSyntax {
-            message: message.into(),
-            span,
-            line,
-        }
+    fn expect(&mut self, want: T, lbl: &'static str) -> Result<(), ParseError> {
+        let (got, s, l) = self.next_spanned();
+        if got == want { Ok(()) } else { Err(self.err_ua(got, lbl, s, l)) }
     }
-
-    /// for error sites built off peek() with no advance yet, current_span/line is already correct
-    fn err_unexpected(&self, got: Token, expected: impl Into<String>) -> ParseError {
-        self.err_unexpected_at(got, expected, self.current_span(), self.current_line())
+    fn expect_kw(&mut self, kw: K) -> Result<(), ParseError> {
+        let (got, s, l) = self.next_spanned();
+        if got == T::Keyword(kw.clone()) { Ok(()) } else { Err(self.err_ua(got, format!("`{kw}`"), s, l)) }
     }
-
-    fn err_invalid(&self, message: impl Into<String>) -> ParseError {
-        self.err_invalid_at(message, self.current_span(), self.current_line())
-    }
-
-    fn expect(&mut self, want: Token, label: &'static str) -> Result<(), ParseError> {
-        let (got, span, line) = self.advance_spanned();
-        if got == want {
-            Ok(())
-        } else {
-            Err(self.err_unexpected_at(got, label, span, line))
-        }
-    }
-
-    fn expect_keyword(&mut self, kw: Keyword) -> Result<(), ParseError> {
-        let (got, span, line) = self.advance_spanned();
-        match &got {
-            Token::Keyword(k) if *k == kw => Ok(()),
-            _ => Err(self.err_unexpected_at(got, format!("`{kw}`"), span, line)),
-        }
-    }
-
     fn expect_ident(&mut self) -> Result<String, ParseError> {
-        let (got, span, line) = self.advance_spanned();
-        match got {
-            Token::Identifier(s) => Ok(s.to_string()),
-            _ => Err(self.err_unexpected_at(got, "identifier", span, line)),
+        match self.next_spanned() {
+            (T::Identifier(s), _, _) => Ok(s.into()),
+            (g, s, l) => Err(self.err_ua(g, "identifier", s, l)),
         }
     }
-
-    fn parse_doc_comments(&mut self) -> Vec<String> {
-        let mut doc = Vec::new();
-        while let Token::DocComment(s) = self.peek().clone() {
+    fn expect_num(&mut self) -> Result<i128, ParseError> {
+        match self.next_spanned() {
+            (T::IntLiteral(s), sp, l) => s.parse().map_err(|_| self.err_ia(format!("Number too large or invalid: {s}"), sp, l)),
+            (g, sp, l) => Err(self.err_ua(g, "number", sp, l)),
+        }
+    }
+    fn parse_usize(&mut self) -> Result<usize, ParseError> {
+        let (s, l) = self.here();
+        let raw = self.expect_num()?;
+        usize::try_from(raw).map_err(|_| self.err_ia(format!("fixed size `{raw}` is out of range"), s, l))
+    }
+    fn parse_docs(&mut self) -> Vec<String> {
+        let mut d = Vec::new();
+        while let T::DocComment(s) = self.peek().clone() {
             self.advance();
-            doc.push(s.to_string());
+            d.push(s.into());
         }
-        doc
+        d
+    }
+    fn peek_sig(&self) -> T {
+        self.tokens[self.pos..].iter().find(|t| !matches!(t.token, T::DocComment(_))).map_or(T::Eof, |t| t.token.clone())
+    }
+    fn braced<R>(&mut self, f: impl FnOnce(&mut Self) -> Result<R, ParseError>) -> Result<R, ParseError> {
+        self.expect(T::LBrace, "'{'")?;
+        let r = f(self)?;
+        self.expect(T::RBrace, "'}'")?;
+        Ok(r)
+    }
+    fn delimited<R>(
+        &mut self,
+        close: T,
+        exp: &'static str,
+        mut item: impl FnMut(&mut Self) -> Result<R, ParseError>,
+    ) -> Result<Vec<R>, ParseError> {
+        let mut out = Vec::new();
+        loop {
+            out.push(item(self)?);
+            if self.eat(T::Comma) {
+                continue;
+            }
+            if self.eat(close.clone()) {
+                return Ok(out);
+            }
+            return Err(self.err_u(self.peek().clone(), exp));
+        }
     }
 
-    /// skips past doc-comment tokens; used at dispatch points that switch on the token itself
-    fn peek_significant(&self) -> Token {
-        let mut i = self.pos;
-        while matches!(
-            self.tokens.get(i).map(|t| &t.token),
-            Some(Token::DocComment(_))
-        ) {
-            i += 1;
+    fn parse_extends(&mut self, allow_args: bool) -> Result<Option<ExtendsAst>, ParseError> {
+        let (s, line) = self.here();
+        if !self.eat_kw(K::Extends) {
+            return Ok(None);
         }
-        self.tokens
-            .get(i)
-            .map(|t| t.token.clone())
-            .unwrap_or(Token::Eof)
-    }
-
-    fn expect_number(&mut self) -> Result<i128, ParseError> {
-        let (got, span, line) = self.advance_spanned();
-        match got {
-            Token::IntLiteral(s) => s.parse::<i128>().map_err(|_| {
-                self.err_invalid_at(format!("Number too large or invalid: {}", s), span, line)
-            }),
-            _ => Err(self.err_unexpected_at(got, "number", span, line)),
-        }
+        let name = self.expect_ident()?;
+        let args = if allow_args && self.eat(T::LAngle) {
+            self.delimited(T::RAngle, "',' or '>'", |p| {
+                if matches!(p.peek(), T::Identifier(s) if s == "_") {
+                    p.advance();
+                    Ok(GenericArgAst::Wildcard)
+                } else {
+                    Ok(GenericArgAst::Type(p.parse_type()?))
+                }
+            })?
+        } else {
+            Vec::new()
+        };
+        self.expect(T::At, "'@'")?;
+        let version = self.expect_num()?;
+        Ok(Some(ExtendsAst { name, version, args, span: self.spanned(s), line }))
     }
 
     pub fn parse_schema(&mut self) -> Result<SchemaAst, ParseError> {
-        let doc = self.parse_doc_comments();
-        let (start_span, start_line) = self.here();
-        // `import` is only valid inside the `schema { }` block, not before it —
-        // callers used to other languages' file-scope imports hit this first
-        if matches!(self.peek(), Token::Keyword(Keyword::Import)) {
-            return Err(self.err_invalid(
+        let doc = self.parse_docs();
+        let (start, line) = self.here();
+        if matches!(self.peek(), T::Keyword(K::Import)) {
+            return Err(self.err_i(
                 "`import` must be declared inside the `schema { }` block, e.g. `schema Foo { import \"other.pojoc\" as Other ... }`",
             ));
         }
-        self.expect_keyword(Keyword::Schema)?;
+        self.expect_kw(K::Schema)?;
         let name = self.expect_ident()?;
-        self.expect(Token::LBrace, "'{'")?;
-
-        let mut imports = Vec::new();
-        let mut seen_aliases = HashSet::new();
-        while matches!(self.peek(), Token::Keyword(Keyword::Import)) {
-            let (imp_span, imp_line) = self.here();
-            self.advance();
-
-            let path = match self.advance_spanned() {
-                (Token::StringLiteral(s), _, _) => s.to_string(),
-                (got, span, line) => {
-                    return Err(self.err_unexpected_at(got, "string path", span, line));
-                }
+        self.expect(T::LBrace, "'{'")?;
+        let (mut imports, mut seen) = (Vec::new(), HashSet::new());
+        while self.eat_kw(K::Import) {
+            let (is, il) = (self.last_span(), self.line());
+            let path = match self.next_spanned() {
+                (T::StringLiteral(s), _, _) => s.into(),
+                (g, sp, ln) => return Err(self.err_ua(g, "string path", sp, ln)),
             };
-
-            self.expect_keyword(Keyword::As)?;
-            let (alias_span, alias_line) = self.here();
+            self.expect_kw(K::As)?;
+            let (as_s, as_l) = self.here();
             let alias = self.expect_ident()?;
-            if !seen_aliases.insert(alias.clone()) {
-                return Err(self.err_invalid_at(
-                    format!("duplicate import alias `{alias}`"),
-                    alias_span,
-                    alias_line,
-                ));
+            if !seen.insert(alias.clone()) {
+                return Err(self.err_ia(format!("duplicate import alias `{alias}`"), as_s, as_l));
             }
-
-            let span = imp_span.join(self.last_consumed_span());
-            imports.push(ImportDeclAst {
-                path,
-                alias,
-                span,
-                line: imp_line,
-            });
+            imports.push(ImportDeclAst { path, alias, span: self.spanned(is), line: il });
         }
-
         let mut versions: Vec<VersionAst> = Vec::new();
-        let mut seen_versions = HashSet::new();
-
-        while !matches!(self.peek(), Token::RBrace | Token::Eof) {
-            let version_ast = self.parse_version(versions.is_empty())?;
-            if !seen_versions.insert(version_ast.version) {
-                return Err(self.err_invalid(format!("duplicate version: {}", version_ast.version)));
+        while !matches!(self.peek(), T::RBrace | T::Eof) {
+            let ver = self.parse_version(versions.is_empty())?;
+            if versions.iter().any(|v| v.version == ver.version) {
+                return Err(self.err_i(format!("duplicate version: {}", ver.version)));
             }
-            if let Some(prev) = versions.last()
-                && version_ast.version <= prev.version
+            if let Some(p) = versions.last()
+                && ver.version <= p.version
             {
-                return Err(self.err_invalid_at(
-                    format!(
-                        "version {} must be greater than previous version {}",
-                        version_ast.version, prev.version
-                    ),
-                    version_ast.span,
-                    version_ast.line,
+                return Err(self.err_ia(
+                    format!("version {} must be greater than previous version {}", ver.version, p.version),
+                    ver.span,
+                    ver.line,
                 ));
             }
-            versions.push(version_ast);
+            versions.push(ver);
         }
-
-        self.expect(Token::RBrace, "'}'")?;
-        if !matches!(self.peek(), Token::Eof) {
-            let (got, span, line) = self.advance_spanned();
-            return Err(self.err_unexpected_at(got, "end of file", span, line));
+        self.expect(T::RBrace, "'}'")?;
+        if !matches!(self.peek(), T::Eof) {
+            let (g, s, l) = self.next_spanned();
+            return Err(self.err_ua(g, "end of file", s, l));
         }
-        let span = start_span.join(self.last_consumed_span());
-        Ok(SchemaAst {
-            name,
-            imports,
-            versions,
-            doc,
-            span,
-            line: start_line,
-        })
+        Ok(SchemaAst { name, imports, versions, doc, span: self.spanned(start), line })
     }
 
-    fn parse_version(&mut self, is_first_version: bool) -> Result<VersionAst, ParseError> {
-        let (start_span, start_line) = self.here();
-        self.expect_keyword(Keyword::Version)?;
-        let version = self.expect_number()?;
-        self.expect(Token::LBrace, "'{'")?;
-
-        let mut seen_sections: HashSet<&'static str> = HashSet::new();
-        // type/enum/union/bitset share one namespace per version; resolve() picks one
-        // by priority if names collide, so catch the collision here instead
-        let mut seen_decl_names: HashMap<String, &'static str> = HashMap::new();
-        let mut blocks = Vec::new();
-
-        while !matches!(self.peek(), Token::RBrace | Token::Eof) {
-            let (block_span, block_line) = self.here();
-            let block = self.parse_version_block()?;
-
+    fn parse_version(&mut self, is_first: bool) -> Result<VersionAst, ParseError> {
+        let (start, line) = self.here();
+        self.expect_kw(K::Version)?;
+        let version = self.expect_num()?;
+        self.expect(T::LBrace, "'{'")?;
+        let (mut secs, mut decls, mut blocks) = (HashSet::new(), HashMap::<String, &'static str>::new(), Vec::new());
+        while !matches!(self.peek(), T::RBrace | T::Eof) {
+            let (bs, bl) = self.here();
+            let block = match self.peek_sig() {
+                T::Keyword(K::Enum) => VersionBlockAst::EnumDef(self.parse_enum_def()?),
+                T::Keyword(K::Union) => VersionBlockAst::UnionDef(self.parse_union_def()?),
+                T::Keyword(K::Type) => VersionBlockAst::TypeDef(self.parse_type_def()?),
+                T::Keyword(K::Bitset) => VersionBlockAst::BitsetDef(self.parse_bitset_def()?),
+                T::Keyword(K::Fields) => {
+                    self.expect_kw(K::Fields)?;
+                    VersionBlockAst::Fields(self.braced(Self::parse_field_list)?)
+                }
+                T::Keyword(K::Diff) => {
+                    self.expect_kw(K::Diff)?;
+                    VersionBlockAst::Diff(self.braced(Self::parse_diff_ops)?)
+                }
+                got => return Err(self.err_u(got, "enum / union / type / fields / diff")),
+            };
             match &block {
                 VersionBlockAst::Fields(_) => {
-                    if !seen_sections.insert("fields") {
-                        return Err(self.err_invalid(format!(
-                            "version {} has duplicate `fields` block",
-                            version
-                        )));
+                    if !secs.insert("fields") {
+                        return Err(self.err_i(format!("version {version} has duplicate `fields` block")));
                     }
-                    // only the first version may use `fields`; later ones use `diff`,
-                    // otherwise fields would silently duplicate on top of the prior version
-                    if !is_first_version {
-                        return Err(self.err_invalid_at(
-                            format!(
-                                "version {} uses a `fields` block, but only the schema's first version may — later versions must use `diff {{ }}` to describe changes",
-                                version
-                            ),
-                            block_span,
-                            block_line,
-                        ));
+                    if !is_first {
+                        return Err(self.err_ia(format!("version {version} uses a `fields` block, but only the schema's first version may — later versions must use `diff {{ }}` to describe changes"), bs, bl));
                     }
                 }
                 VersionBlockAst::Diff(_) => {
-                    if !seen_sections.insert("diff") {
-                        return Err(self.err_invalid(format!(
-                            "version {} has duplicate `diff` block",
-                            version
-                        )));
+                    if !secs.insert("diff") {
+                        return Err(self.err_i(format!("version {version} has duplicate `diff` block")));
                     }
-                    // the first version has no prior version to diff against —
-                    // it must declare its shape with `fields { }` instead
-                    if is_first_version {
-                        return Err(self.err_invalid_at(
-                            format!(
-                                "version {} uses a `diff` block, but the first version must use `fields {{ }}` — there's nothing to diff against yet",
-                                version
-                            ),
-                            block_span,
-                            block_line,
-                        ));
+                    if is_first {
+                        return Err(self.err_ia(format!("version {version} uses a `diff` block, but the first version must use `fields {{ }}` — there's nothing to diff against yet"), bs, bl));
                     }
                 }
-                VersionBlockAst::TypeDef(td) => {
-                    self.check_decl_name_unique(&mut seen_decl_names, &td.name, "type", version)?;
-                }
-                VersionBlockAst::EnumDef(ed) => {
-                    self.check_decl_name_unique(&mut seen_decl_names, ed.name(), "enum", version)?;
-                }
-                VersionBlockAst::UnionDef(ud) => {
-                    self.check_decl_name_unique(&mut seen_decl_names, ud.name(), "union", version)?;
-                }
-                VersionBlockAst::BitsetDef(bd) => {
-                    self.check_decl_name_unique(
-                        &mut seen_decl_names,
-                        bd.name(),
-                        "bitset",
-                        version,
-                    )?;
+                _ => {
+                    if let Some((n, k, _, _)) = block.decl_header()
+                        && let Some(prev) = decls.insert(n.into(), k)
+                    {
+                        return Err(self.err_i(format!("version {version} declares `{n}` as a {k}, but it's already defined as a {prev}")));
+                    }
                 }
             }
-
             blocks.push(block);
         }
-
-        self.expect(Token::RBrace, "'}'")?;
-        let span = start_span.join(self.last_consumed_span());
-        Ok(VersionAst {
-            version,
-            blocks,
-            span,
-            line: start_line,
-        })
-    }
-
-    /// Records `name` as declared with kind `kind` ("type"/"enum"/"union"/"bitset")
-    /// in this version. Errors if the name was already taken — possibly by a
-    /// different kind, since they all share one namespace.
-    fn check_decl_name_unique(
-        &self,
-        seen: &mut HashMap<String, &'static str>,
-        name: &str,
-        kind: &'static str,
-        version: i128,
-    ) -> Result<(), ParseError> {
-        if let Some(existing_kind) = seen.insert(name.to_string(), kind) {
-            return Err(self.err_invalid(format!(
-                "version {} declares `{}` as a {}, but it's already defined as a {}",
-                version, name, kind, existing_kind
-            )));
-        }
-        Ok(())
-    }
-
-    fn parse_version_block(&mut self) -> Result<VersionBlockAst, ParseError> {
-        match self.peek_significant() {
-            Token::Keyword(Keyword::Enum) => Ok(VersionBlockAst::EnumDef(self.parse_enum_def()?)),
-            Token::Keyword(Keyword::Union) => {
-                Ok(VersionBlockAst::UnionDef(self.parse_union_def()?))
-            }
-            Token::Keyword(Keyword::Type) => Ok(VersionBlockAst::TypeDef(self.parse_type_def()?)),
-            Token::Keyword(Keyword::Bitset) => {
-                Ok(VersionBlockAst::BitsetDef(self.parse_bitset_def()?))
-            }
-            Token::Keyword(Keyword::Fields) => {
-                Ok(VersionBlockAst::Fields(self.parse_fields_block()?))
-            }
-            Token::Keyword(Keyword::Diff) => Ok(VersionBlockAst::Diff(self.parse_diff_block()?)),
-            got => Err(self.err_unexpected(got, "enum / union / type / fields / diff")),
-        }
-    }
-
-    fn parse_generic_params(&mut self) -> Result<Vec<String>, ParseError> {
-        if !matches!(self.peek(), Token::LAngle) {
-            return Ok(Vec::new());
-        }
-        self.advance();
-        let mut params = Vec::new();
-        loop {
-            let (name, span, line) = {
-                let (span, line) = self.here();
-                (self.expect_ident()?, span, line)
-            };
-            if params.contains(&name) {
-                return Err(self.err_invalid_at(
-                    format!("duplicate type parameter '{name}'"),
-                    span,
-                    line,
-                ));
-            }
-            params.push(name);
-            match self.peek() {
-                Token::Comma => {
-                    self.advance();
-                }
-                Token::RAngle => {
-                    self.advance();
-                    break;
-                }
-                got => return Err(self.err_unexpected(got.clone(), "',' or '>'")),
-            }
-        }
-        Ok(params)
-    }
-
-    fn parse_generic_args(&mut self) -> Result<Vec<GenericArgAst>, ParseError> {
-        if !matches!(self.peek(), Token::LAngle) {
-            return Ok(Vec::new());
-        }
-        self.advance();
-        let mut args = Vec::new();
-        loop {
-            if matches!(self.peek(), Token::Identifier(s) if s == "_") {
-                self.advance();
-                args.push(GenericArgAst::Wildcard);
-            } else {
-                args.push(GenericArgAst::Type(self.parse_type()?));
-            }
-            match self.peek() {
-                Token::Comma => {
-                    self.advance();
-                }
-                Token::RAngle => {
-                    self.advance();
-                    break;
-                }
-                got => return Err(self.err_unexpected(got.clone(), "',' or '>'")),
-            }
-        }
-        Ok(args)
+        self.expect(T::RBrace, "'}'")?;
+        Ok(VersionAst { version, blocks, span: self.spanned(start), line })
     }
 
     fn parse_type_def(&mut self) -> Result<TypeDefAst, ParseError> {
-        let doc = self.parse_doc_comments();
-        let (start_span, start_line) = self.here();
-        self.expect_keyword(Keyword::Type)?;
+        let doc = self.parse_docs();
+        let (start, line) = self.here();
+        self.expect_kw(K::Type)?;
         let name = self.expect_ident()?;
-        let params = self.parse_generic_params()?;
-
-        let extends = if matches!(self.peek(), Token::Keyword(Keyword::Extends)) {
-            let (ext_span, ext_line) = self.here();
-            self.advance();
-            let parent_name = self.expect_ident()?;
-            let args = self.parse_generic_args()?;
-            self.expect(Token::At, "'@'")?;
-            let version = self.expect_number()?;
-            let span = ext_span.join(self.last_consumed_span());
-            Some(ExtendsAst {
-                name: parent_name,
-                version,
-                args,
-                span,
-                line: ext_line,
-            })
+        let params = if self.eat(T::LAngle) {
+            let mut seen = HashSet::new();
+            self.delimited(T::RAngle, "',' or '>'", |p| {
+                let (s, l) = p.here();
+                let n = p.expect_ident()?;
+                if !seen.insert(n.clone()) {
+                    return Err(p.err_ia(format!("duplicate type parameter '{n}'"), s, l));
+                }
+                Ok(n)
+            })?
         } else {
-            None
+            Vec::new()
         };
+        let extends = self.parse_extends(true)?;
+        let body = self.braced(|p| {
+            if extends.is_some() { Ok(TypeBody::Diff(p.parse_diff_ops()?)) } else { Ok(TypeBody::Fields(p.parse_field_list()?)) }
+        })?;
+        Ok(TypeDefAst { name, params, extends, body, doc, span: self.spanned(start), line })
+    }
 
-        self.expect(Token::LBrace, "'{'")?;
-        let body = if extends.is_some() {
-            TypeBody::Diff(self.parse_diff_ops()?)
-        } else {
-            TypeBody::Fields(self.parse_field_list()?)
-        };
-        self.expect(Token::RBrace, "'}'")?;
+    fn parse_decl_head(&mut self, kw: K) -> Result<DeclarationHead, ParseError> {
+        let doc = self.parse_docs();
+        let (s, l) = self.here();
+        self.expect_kw(kw)?;
+        Ok((doc, s, l, self.expect_ident()?, self.parse_extends(false)?))
+    }
 
-        let span = start_span.join(self.last_consumed_span());
-        Ok(TypeDefAst {
-            name,
-            params,
-            extends,
-            body,
-            doc,
-            span,
-            line: start_line,
-        })
+    fn parse_simple_variants(&mut self, kind: &str) -> Result<Vec<VariantNode>, ParseError> {
+        let (mut vars, mut seen) = (Vec::new(), HashSet::new());
+        while matches!(self.peek(), T::Identifier(_) | T::DocComment(_)) {
+            let doc = self.parse_docs();
+            let (span, line) = self.here();
+            let name = self.expect_ident()?;
+            if !seen.insert(name.clone()) {
+                return Err(self.err_i(format!("duplicate {kind} variant `{name}`")));
+            }
+            self.eat(T::Comma);
+            vars.push(VariantNode { name, doc, span, line });
+        }
+        Ok(vars)
+    }
+
+    fn parse_rename(&mut self) -> Result<(String, String), ParseError> {
+        self.advance();
+        let from = self.expect_ident()?;
+        self.expect(T::Arrow, "'->'")?;
+        let to = self.expect_ident()?;
+        self.eat(T::Comma);
+        Ok((from, to))
+    }
+
+    fn parse_ops<R>(
+        &mut self,
+        kind: &str,
+        mut next: impl FnMut(&mut Self, Vec<String>, Span, u32) -> Result<(String, R), ParseError>,
+    ) -> Result<Vec<R>, ParseError> {
+        let (mut ops, mut seen) = (Vec::new(), HashSet::new());
+        while !matches!(self.peek(), T::RBrace | T::Eof) {
+            let doc = self.parse_docs();
+            let (s, l) = self.here();
+            let (key, op) = next(self, doc, s, l)?;
+            if !seen.insert(key.clone()) {
+                return Err(self.err_i(format!("variant `{key}` appears more than once in {kind} ops")));
+            }
+            ops.push(op);
+        }
+        Ok(ops)
     }
 
     fn parse_enum_def(&mut self) -> Result<EnumDefAst, ParseError> {
-        let doc = self.parse_doc_comments();
-        let (start_span, start_line) = self.here();
-        self.expect_keyword(Keyword::Enum)?;
-        let name = self.expect_ident()?;
-
-        if matches!(self.peek(), Token::Keyword(Keyword::Extends)) {
-            let (ext_span, ext_line) = self.here();
-            self.advance();
-            let base_name = self.expect_ident()?;
-            self.expect(Token::At, "'@'")?;
-            let base_version = self.expect_number()?;
-            let base_span = ext_span.join(self.last_consumed_span());
-            let base = ExtendsAst {
-                name: base_name,
-                version: base_version,
-                args: Vec::new(),
-                span: base_span,
-                line: ext_line,
-            };
-
-            self.expect(Token::LBrace, "'{'")?;
-            let ops = self.parse_enum_ops()?;
-            self.expect(Token::RBrace, "'}'")?;
-
-            let span = start_span.join(self.last_consumed_span());
-            return Ok(EnumDefAst::Extension {
-                name,
-                base,
-                ops,
-                doc,
-                span,
-                line: start_line,
-            });
+        let (doc, start, line, name, base) = self.parse_decl_head(K::Enum)?;
+        if let Some(base) = base {
+            let ops = self.braced(|p| {
+                p.parse_ops("enum", |p, doc, s, l| match p.peek().clone() {
+                    T::Plus => {
+                        p.advance();
+                        let n = p.expect_ident()?;
+                        p.eat(T::Comma);
+                        Ok((n.clone(), EnumVariantOpAst::Add { name: n, doc, span: p.spanned(s), line: l }))
+                    }
+                    T::Tilde => {
+                        let (from, to) = p.parse_rename()?;
+                        Ok((from.clone(), EnumVariantOpAst::Rename { from, to, span: p.spanned(s), line: l }))
+                    }
+                    T::Minus => Err(p.err_i("enum variants cannot be removed — removing a variant makes old wire values undecodable")),
+                    got => Err(p.err_u(got, "+ (add) or ~ (rename) in enum extension")),
+                })
+            })?;
+            return Ok(EnumDefAst::Extension { name, base, ops, doc, span: self.spanned(start), line });
         }
-
-        self.expect(Token::LBrace, "'{'")?;
-        let mut variants = Vec::new();
-        let mut seen = HashSet::new();
-        while matches!(self.peek(), Token::Identifier(_) | Token::DocComment(_)) {
-            let variant_doc = self.parse_doc_comments();
-            let (v_span, v_line) = self.here();
-            let variant = self.expect_ident()?;
-            if !seen.insert(variant.clone()) {
-                return Err(self.err_invalid(format!("duplicate enum variant `{}`", variant)));
-            }
-            if matches!(self.peek(), Token::Comma) {
-                self.advance();
-            }
-            variants.push(EnumVariantNode {
-                name: variant,
-                doc: variant_doc,
-                span: v_span,
-                line: v_line,
-            });
-        }
-        self.expect(Token::RBrace, "'}'")?;
-        let span = start_span.join(self.last_consumed_span());
-        Ok(EnumDefAst::Definition {
-            name,
-            variants,
-            doc,
-            span,
-            line: start_line,
-        })
-    }
-
-    fn parse_enum_ops(&mut self) -> Result<Vec<EnumVariantOpAst>, ParseError> {
-        let mut ops = Vec::new();
-        let mut seen = HashSet::new();
-        while !matches!(self.peek(), Token::RBrace | Token::Eof) {
-            let doc = self.parse_doc_comments();
-            let (op_span, op_line) = self.here();
-            let op = match self.peek().clone() {
-                Token::Plus => {
-                    self.advance();
-                    let name = self.expect_ident()?;
-                    if matches!(self.peek(), Token::Comma) { self.advance(); }
-                    EnumVariantOpAst::Add { name, doc, span: op_span.join(self.last_consumed_span()), line: op_line }
-                }
-                Token::Tilde => {
-                    self.advance();
-                    let from = self.expect_ident()?;
-                    self.expect(Token::Arrow, "'->'")?;
-                    let to = self.expect_ident()?;
-                    if matches!(self.peek(), Token::Comma) { self.advance(); }
-                    EnumVariantOpAst::Rename { from, to, span: op_span.join(self.last_consumed_span()), line: op_line }
-                }
-                Token::Minus => return Err(self.err_invalid(
-                    "enum variants cannot be removed — removing a variant makes old wire values undecodable",
-                )),
-                got => return Err(self.err_unexpected(got, "+ (add) or ~ (rename) in enum extension")),
-            };
-
-            let key = match &op {
-                EnumVariantOpAst::Add { name, .. } => name.clone(),
-                EnumVariantOpAst::Rename { from, .. } => from.clone(),
-            };
-            if !seen.insert(key.clone()) {
-                return Err(self.err_invalid(format!(
-                    "variant `{}` appears more than once in enum ops",
-                    key
-                )));
-            }
-            ops.push(op);
-        }
-        Ok(ops)
+        let variants = self.braced(|p| p.parse_simple_variants("enum"))?;
+        Ok(EnumDefAst::Definition { name, variants, doc, span: self.spanned(start), line })
     }
 
     fn parse_bitset_def(&mut self) -> Result<BitsetDefAst, ParseError> {
-        let doc = self.parse_doc_comments();
-        let (start_span, start_line) = self.here();
-        self.expect_keyword(Keyword::Bitset)?;
-        let name = self.expect_ident()?;
-
-        if matches!(self.peek(), Token::Keyword(Keyword::Extends)) {
-            let (ext_span, ext_line) = self.here();
-            self.advance();
-            let base_name = self.expect_ident()?;
-            self.expect(Token::At, "'@'")?;
-            let base_version = self.expect_number()?;
-            let base_span = ext_span.join(self.last_consumed_span());
-            let base = ExtendsAst {
-                name: base_name,
-                version: base_version,
-                args: Vec::new(),
-                span: base_span,
-                line: ext_line,
-            };
-
-            self.expect(Token::LBrace, "'{'")?;
-            let ops = self.parse_bitset_ops()?;
-            self.expect(Token::RBrace, "'}'")?;
-
-            let span = start_span.join(self.last_consumed_span());
-            return Ok(BitsetDefAst::Extension {
-                name,
-                base,
-                ops,
-                doc,
-                span,
-                line: start_line,
-            });
+        let (doc, start, line, name, base) = self.parse_decl_head(K::Bitset)?;
+        if let Some(base) = base {
+            let ops = self.braced(|p| {
+                p.parse_ops("bitset", |p, doc, s, l| match p.peek().clone() {
+                    T::Plus => {
+                        p.advance();
+                        let n = p.expect_ident()?;
+                        p.eat(T::Comma);
+                        Ok((n.clone(), BitsetOpAst::Add { name: n, doc, span: p.spanned(s), line: l }))
+                    }
+                    T::Minus => {
+                        p.advance();
+                        let n = p.expect_ident()?;
+                        p.eat(T::Comma);
+                        Ok((n.clone(), BitsetOpAst::Remove { name: n, span: p.spanned(s), line: l }))
+                    }
+                    got => Err(p.err_u(got, "+ (add) or - (remove) in bitset extension")),
+                })
+            })?;
+            return Ok(BitsetDefAst::Extension { name, base, ops, doc, span: self.spanned(start), line });
         }
-
-        self.expect(Token::LBrace, "'{'")?;
-        let mut variants = Vec::new();
-        let mut seen = HashSet::new();
-
-        while matches!(self.peek(), Token::Identifier(_) | Token::DocComment(_)) {
-            let variant_doc = self.parse_doc_comments();
-            let (v_span, v_line) = self.here();
-            let v = self.expect_ident()?;
-            if !seen.insert(v.clone()) {
-                return Err(self.err_invalid(format!("duplicate bitset variant `{}`", v)));
-            }
-            if matches!(self.peek(), Token::Comma) {
-                self.advance();
-            }
-            variants.push(BitsetVariantNode {
-                name: v,
-                doc: variant_doc,
-                span: v_span,
-                line: v_line,
-            });
-        }
-
-        self.expect(Token::RBrace, "'}'")?;
-
+        let variants = self.braced(|p| p.parse_simple_variants("bitset"))?;
         if variants.is_empty() {
-            return Err(
-                self.err_invalid(format!("bitset `{}` must have at least one variant", name))
-            );
+            return Err(self.err_i(format!("bitset `{name}` must have at least one variant")));
         }
         if variants.len() > 32 {
-            return Err(self.err_invalid(format!("bitset `{}` exceeds 32 variants", name)));
+            return Err(self.err_i(format!("bitset `{name}` exceeds 32 variants")));
         }
-
-        let span = start_span.join(self.last_consumed_span());
-        Ok(BitsetDefAst::Definition {
-            name,
-            variants,
-            doc,
-            span,
-            line: start_line,
-        })
-    }
-
-    fn parse_bitset_ops(&mut self) -> Result<Vec<BitsetOpAst>, ParseError> {
-        let mut ops = Vec::new();
-        let mut seen = HashSet::new();
-
-        while !matches!(self.peek(), Token::RBrace | Token::Eof) {
-            let doc = self.parse_doc_comments();
-            let (op_span, op_line) = self.here();
-            let op = match self.peek().clone() {
-                Token::Plus => {
-                    self.advance();
-                    let name = self.expect_ident()?;
-                    if matches!(self.peek(), Token::Comma) {
-                        self.advance();
-                    }
-                    BitsetOpAst::Add {
-                        name,
-                        doc,
-                        span: op_span.join(self.last_consumed_span()),
-                        line: op_line,
-                    }
-                }
-                Token::Minus => {
-                    self.advance();
-                    let name = self.expect_ident()?;
-                    if matches!(self.peek(), Token::Comma) {
-                        self.advance();
-                    }
-                    BitsetOpAst::Remove {
-                        name,
-                        span: op_span.join(self.last_consumed_span()),
-                        line: op_line,
-                    }
-                }
-                got => {
-                    return Err(
-                        self.err_unexpected(got, "+ (add) or - (remove) in bitset extension")
-                    );
-                }
-            };
-
-            let key = match &op {
-                BitsetOpAst::Add { name, .. } => name.clone(),
-                BitsetOpAst::Remove { name, .. } => name.clone(),
-            };
-            if !seen.insert(key.clone()) {
-                return Err(self.err_invalid(format!(
-                    "variant `{}` appears more than once in bitset ops",
-                    key
-                )));
-            }
-            ops.push(op);
-        }
-        Ok(ops)
+        Ok(BitsetDefAst::Definition { name, variants, doc, span: self.spanned(start), line })
     }
 
     fn parse_union_def(&mut self) -> Result<UnionDefAst, ParseError> {
-        let doc = self.parse_doc_comments();
-        let (start_span, start_line) = self.here();
-        self.expect_keyword(Keyword::Union)?;
-        let name = self.expect_ident()?;
-
-        if matches!(self.peek(), Token::Keyword(Keyword::Extends)) {
-            let (ext_span, ext_line) = self.here();
-            self.advance();
-            let base_name = self.expect_ident()?;
-            self.expect(Token::At, "'@'")?;
-            let base_version = self.expect_number()?;
-            let base_span = ext_span.join(self.last_consumed_span());
-            let base = ExtendsAst {
-                name: base_name,
-                version: base_version,
-                args: Vec::new(),
-                span: base_span,
-                line: ext_line,
-            };
-
-            self.expect(Token::LBrace, "'{'")?;
-            let ops = self.parse_union_ops()?;
-            self.expect(Token::RBrace, "'}'")?;
-
-            let span = start_span.join(self.last_consumed_span());
-            return Ok(UnionDefAst::Extension {
-                name,
-                base,
-                ops,
-                doc,
-                span,
-                line: start_line,
-            });
+        let (doc, start, line, name, base) = self.parse_decl_head(K::Union)?;
+        if let Some(base) = base {
+            let ops = self.braced(|p| {
+                p.parse_ops("union", |p, doc, s, l| match p.peek().clone() {
+                    T::Plus => {
+                        p.advance();
+                        let n = p.expect_ident()?;
+                        p.expect(T::Colon, "':'")?;
+                        let payload_ty = p.parse_type()?;
+                        p.eat(T::Comma);
+                        Ok((n.clone(), UnionVariantOpAst::Add { name: n, payload_ty, doc, span: p.spanned(s), line: l }))
+                    }
+                    T::Tilde => {
+                        let (from, to) = p.parse_rename()?;
+                        Ok((from.clone(), UnionVariantOpAst::Rename { from, to, span: p.spanned(s), line: l }))
+                    }
+                    T::Minus => Err(p.err_i("union variants cannot be removed — removing a variant makes old wire values undecodable")),
+                    got => Err(p.err_u(got, "+ (add) or ~ (rename) in union extension")),
+                })
+            })?;
+            return Ok(UnionDefAst::Extension { name, base, ops, doc, span: self.spanned(start), line });
         }
-
-        self.expect(Token::LBrace, "'{'")?;
-        let mut variants = Vec::new();
-        let mut seen = HashSet::new();
-
-        while matches!(self.peek(), Token::Identifier(_) | Token::DocComment(_)) {
-            let variant_doc = self.parse_doc_comments();
-            let (v_span, v_line) = self.here();
-            let variant_name = self.expect_ident()?;
-            if !seen.insert(variant_name.clone()) {
-                return Err(self.err_invalid(format!("duplicate union variant `{}`", variant_name)));
+        let variants = self.braced(|p| {
+            let (mut vars, mut seen) = (Vec::new(), HashSet::new());
+            while matches!(p.peek(), T::Identifier(_) | T::DocComment(_)) {
+                let vdoc = p.parse_docs();
+                let (vs, vl) = p.here();
+                let vn = p.expect_ident()?;
+                if !seen.insert(vn.clone()) {
+                    return Err(p.err_i(format!("duplicate union variant `{vn}`")));
+                }
+                p.expect(T::Colon, "':'")?;
+                let payload_ty = p.parse_type()?;
+                p.eat(T::Comma);
+                vars.push(UnionVariantAst { name: vn, payload_ty, doc: vdoc, span: p.spanned(vs), line: vl });
             }
-
-            self.expect(Token::Colon, "':'")?;
-            let payload_ty = self.parse_type()?;
-
-            if matches!(self.peek(), Token::Comma) {
-                self.advance();
-            }
-
-            let span = v_span.join(self.last_consumed_span());
-            variants.push(UnionVariantAst {
-                name: variant_name,
-                payload_ty,
-                doc: variant_doc,
-                span,
-                line: v_line,
-            });
-        }
-
-        self.expect(Token::RBrace, "'}'")?;
-
+            Ok(vars)
+        })?;
         if variants.is_empty() {
-            return Err(
-                self.err_invalid(format!("union `{}` must have at least one variant", name))
-            );
+            return Err(self.err_i(format!("union `{name}` must have at least one variant")));
         }
-
-        let span = start_span.join(self.last_consumed_span());
-        Ok(UnionDefAst::Definition {
-            name,
-            variants,
-            doc,
-            span,
-            line: start_line,
-        })
+        Ok(UnionDefAst::Definition { name, variants, doc, span: self.spanned(start), line })
     }
 
-    fn parse_union_ops(&mut self) -> Result<Vec<UnionVariantOpAst>, ParseError> {
-        let mut ops = Vec::new();
-        let mut seen = HashSet::new();
-
-        while !matches!(self.peek(), Token::RBrace | Token::Eof) {
-            let doc = self.parse_doc_comments();
-            let (op_span, op_line) = self.here();
-            match self.peek().clone() {
-                Token::Plus => {
-                    self.advance();
-                    let name = self.expect_ident()?;
-                    self.expect(Token::Colon, "':'")?;
-                    let payload_ty = self.parse_type()?;
-
-                    if matches!(self.peek(), Token::Comma) {
-                        self.advance();
-                    }
-
-                    if !seen.insert(name.clone()) {
-                        return Err(self.err_invalid(format!(
-                            "variant `{}` appears more than once in union ops",
-                            name
-                        )));
-                    }
-
-                    ops.push(UnionVariantOpAst::Add {
-                        name,
-                        payload_ty,
-                        doc,
-                        span: op_span.join(self.last_consumed_span()),
-                        line: op_line,
-                    });
-                }
-                Token::Tilde => {
-                    self.advance();
-                    let from = self.expect_ident()?;
-                    self.expect(Token::Arrow, "'->'")?;
-                    let to = self.expect_ident()?;
-                    if matches!(self.peek(), Token::Comma) {
-                        self.advance();
-                    }
-
-                    if !seen.insert(from.clone()) {
-                        return Err(self.err_invalid(format!(
-                            "variant `{}` appears more than once in union ops",
-                            from
-                        )));
-                    }
-
-                    ops.push(UnionVariantOpAst::Rename {
-                        from,
-                        to,
-                        span: op_span.join(self.last_consumed_span()),
-                        line: op_line,
-                    });
-                }
-                Token::Minus => {
-                    return Err(self.err_invalid("union variants cannot be removed — removing a variant makes old wire values undecodable"));
-                }
-                got => {
-                    return Err(
-                        self.err_unexpected(got, "+ (add) or ~ (rename) in union extension")
-                    );
-                }
-            }
-        }
-
-        Ok(ops)
-    }
-
-    fn parse_fields_block(&mut self) -> Result<FieldsAst, ParseError> {
-        self.expect_keyword(Keyword::Fields)?;
-        self.expect(Token::LBrace, "'{'")?;
-        let fields = self.parse_field_list()?;
-        self.expect(Token::RBrace, "'}'")?;
-        Ok(fields)
-    }
-
-    /// consumes a field's modifier prefix, which is canonically `seekable lazy`.
-    /// the reverse order is rejected so a field's modifiers always render one way.
-    fn parse_field_modifiers(&mut self) -> Result<(bool, bool), ParseError> {
-        let seekable = matches!(self.peek(), Token::Keyword(Keyword::Seekable));
-        if seekable {
-            self.advance();
-        }
-        let lazy = matches!(self.peek(), Token::Keyword(Keyword::Lazy));
-        if lazy {
-            self.advance();
-        }
-        if matches!(self.peek(), Token::Keyword(Keyword::Seekable)) {
-            return Err(self.err_invalid("`seekable` must come before `lazy`"));
+    fn parse_mods(&mut self) -> Result<(bool, bool), ParseError> {
+        let (seekable, lazy) = (self.eat_kw(K::Seekable), self.eat_kw(K::Lazy));
+        if matches!(self.peek(), T::Keyword(K::Seekable)) {
+            return Err(self.err_i("`seekable` must come before `lazy`"));
         }
         Ok((seekable, lazy))
     }
 
-    /// called just after consuming `const`, which admits no other modifier
-    fn reject_const_modifiers(&mut self) -> Result<(), ParseError> {
-        match self.peek() {
-            Token::Keyword(k @ (Keyword::Lazy | Keyword::Seekable)) => {
-                let k = k.to_string();
-                Err(self.err_invalid(format!("a field cannot be both `const` and `{k}`")))
+    fn parse_field_entry(&mut self, name: String, doc: Vec<String>, start: Span, line: u32) -> Result<FieldEntry, ParseError> {
+        self.expect(T::Colon, "':'")?;
+        if self.eat_kw(K::Const) {
+            if let T::Keyword(k @ (K::Lazy | K::Seekable)) = self.peek() {
+                return Err(self.err_i(format!("a field cannot be both `const` and `{k}`")));
             }
-            _ => Ok(()),
+            let ty = self.parse_type()?;
+            self.expect(T::Equals, "'='")?;
+            let value = self.parse_default()?;
+            return Ok(FieldEntry::Const(ConstFieldAst { name, ty, value, doc, span: self.spanned(start), line }));
         }
+        let (seekable, lazy) = self.parse_mods()?;
+        let ty = self.parse_type()?;
+        let default = if self.eat(T::Equals) { Some(self.parse_default()?) } else { None };
+        Ok(FieldEntry::Field(FieldAst { name, ty, default, lazy, seekable, doc, span: self.spanned(start), line }))
     }
 
     fn parse_field_list(&mut self) -> Result<FieldsAst, ParseError> {
-        let mut fields = Vec::new();
-        let mut const_fields = Vec::new();
-        let mut seen_names: HashSet<String> = HashSet::new();
-
-        while matches!(self.peek(), Token::Identifier(_) | Token::DocComment(_)) {
-            let doc = self.parse_doc_comments();
-            let (start_span, start_line) = self.here();
+        let (mut fields, mut const_fields, mut seen) = (Vec::new(), Vec::new(), HashSet::new());
+        while matches!(self.peek(), T::Identifier(_) | T::DocComment(_)) {
+            let doc = self.parse_docs();
+            let (s, l) = self.here();
             let name = self.expect_ident()?;
-            if !seen_names.insert(name.clone()) {
-                return Err(self.err_invalid(format!("field '{}' is defined twice", name)));
+            if !seen.insert(name.clone()) {
+                return Err(self.err_i(format!("field '{name}' is defined twice")));
             }
-            self.expect(Token::Colon, "':'")?;
-
-            let is_const = matches!(self.peek(), Token::Keyword(Keyword::Const));
-
-            if is_const {
-                self.advance();
-                self.reject_const_modifiers()?;
-                let ty = self.parse_type()?;
-                self.expect(Token::Equals, "'='")?;
-                let value = self.parse_default()?;
-                let span = start_span.join(self.last_consumed_span());
-                const_fields.push(ConstFieldAst {
-                    name,
-                    ty,
-                    value,
-                    doc,
-                    span,
-                    line: start_line,
-                });
-            } else {
-                let (seekable, lazy) = self.parse_field_modifiers()?;
-                let ty = self.parse_type()?;
-                let default = if matches!(self.peek(), Token::Equals) {
-                    self.advance();
-                    Some(self.parse_default()?)
-                } else {
-                    None
-                };
-                let span = start_span.join(self.last_consumed_span());
-                fields.push(FieldAst {
-                    name,
-                    ty,
-                    default,
-                    lazy,
-                    seekable,
-                    doc,
-                    span,
-                    line: start_line,
-                });
+            match self.parse_field_entry(name, doc, s, l)? {
+                FieldEntry::Field(f) => fields.push(f),
+                FieldEntry::Const(c) => const_fields.push(c),
             }
         }
-        Ok(FieldsAst {
-            fields,
-            const_fields,
-        })
+        Ok(FieldsAst { fields, const_fields })
     }
 
     fn parse_type(&mut self) -> Result<TypeAst, ParseError> {
         let mut base = match self.peek().clone() {
-            // `intern` is a type-level prefix, not a field-position-only
-            // keyword — recognized here so it composes wherever a type is
-            // parsed: array/map elements, tuple elements, generic args, and
-            // (via the field-position call into `parse_type`) plain fields.
-            // Semantic validity (must wrap a bare `string`) is checked once
-            // the inner type is resolved, in the analyzer.
-            Token::Keyword(Keyword::Intern) => {
+            T::Keyword(K::Intern) => {
                 self.advance();
-                let inner = self.parse_type()?;
-                TypeAst::Interned(Box::new(inner))
+                TypeAst::Interned(Box::new(self.parse_type()?))
             }
-            Token::LBracket => {
+            T::LBracket => {
                 self.advance();
-                let inner = self.parse_type()?;
-                self.expect(Token::RBracket, "']'")?;
-                TypeAst::Array(Box::new(inner))
+                let i = self.parse_type()?;
+                self.expect(T::RBracket, "']'")?;
+                TypeAst::Array(Box::new(i))
             }
-            Token::Identifier(_) => {
+            T::Identifier(_) => {
                 let name = self.expect_ident()?;
-
-                if matches!(self.peek(), Token::At) {
-                    self.advance(); // consume @
-                    let version = self.expect_number()?;
-                    TypeAst::Imported {
-                        alias: name,
-                        version,
-                    }
+                if self.eat(T::At) {
+                    TypeAst::Imported { alias: name, version: self.expect_num()? }
                 } else if name == "vfloat" {
-                    self.parse_vfloat_params()?
-                } else if name == "map" {
-                    self.expect(Token::LAngle, "'<'")?;
-                    let k = self.parse_type()?;
-                    self.expect(Token::Comma, "','")?;
-                    let v = self.parse_type()?;
-                    self.expect(Token::RAngle, "'>'")?;
-                    TypeAst::Map(Box::new(k), Box::new(v))
-                } else if matches!(self.peek(), Token::LAngle) {
-                    self.advance();
-                    let mut args = vec![self.parse_type()?];
-                    while matches!(self.peek(), Token::Comma) {
-                        self.advance();
-                        args.push(self.parse_type()?);
-                    }
-                    self.expect(Token::RAngle, "'>'")?;
-                    let alias = if matches!(self.peek(), Token::Keyword(Keyword::As)) {
-                        self.advance();
-                        Some(self.expect_ident()?)
-                    } else {
-                        None
+                    let (Some(min), Some(max), Some(step)) = self.parse_f64_params(true)? else {
+                        return Err(self.err_i("vfloat requires `min`, `max`, and `step`"));
                     };
+                    TypeAst::VFloat { min, max, step }
+                } else if name == "map" {
+                    self.expect(T::LAngle, "'<'")?;
+                    let k = self.parse_type()?;
+                    self.expect(T::Comma, "','")?;
+                    let v = self.parse_type()?;
+                    self.expect(T::RAngle, "'>'")?;
+                    TypeAst::Map(Box::new(k), Box::new(v))
+                } else if self.eat(T::LAngle) {
+                    let args = self.delimited(T::RAngle, "',' or '>'", Self::parse_type)?;
+                    let alias = if self.eat_kw(K::As) { Some(self.expect_ident()?) } else { None };
                     TypeAst::Generic(name, args, alias)
                 } else {
                     TypeAst::Named(name)
                 }
             }
-            Token::LParen => {
+            T::LParen => {
                 self.advance();
-                let mut elements = Vec::new();
-
-                loop {
-                    elements.push(self.parse_type()?);
-                    match self.peek().clone() {
-                        Token::Comma => {
-                            self.advance();
-                        }
-                        Token::RParen => {
-                            self.advance();
-                            break;
-                        }
-                        got => return Err(self.err_unexpected(got, "',' or ')'")),
-                    }
+                let els = self.delimited(T::RParen, "',' or ')'", Self::parse_type)?;
+                if els.len() < 2 {
+                    return Err(self.err_i("tuple must have at least 2 elements"));
                 }
-
-                if elements.len() < 2 {
-                    return Err(self.err_invalid("tuple must have at least 2 elements"));
-                }
-
-                TypeAst::Tuple(elements)
+                TypeAst::Tuple(els)
             }
-
-            got => return Err(self.err_unexpected(got, "type name or '['")),
+            got => return Err(self.err_u(got, "type name or '['")),
         };
 
-        if matches!(self.peek(), Token::LParen)
-            && matches!(self.peek_ahead(1), Token::Identifier(s) if s == "min" || s == "max")
-        {
-            base = self.parse_constraint_suffix(base)?;
+        if matches!(self.peek(), T::LParen) && matches!(self.peek_ahead(1), T::Identifier(s) if s == "min" || s == "max") {
+            if matches!(base, TypeAst::VFloat { .. } | TypeAst::Constrained { .. }) {
+                return Err(
+                    self.err_i("cannot combine a validation constraint with `vfloat`'s own min/max, or stack two constraint suffixes")
+                );
+            }
+            let (min, max, _) = self.parse_f64_params(false)?;
+            if min.is_none() && max.is_none() {
+                return Err(self.err_i("constraint requires at least one of `min` or `max`"));
+            }
+            if let (Some(mn), Some(mx)) = (min, max)
+                && mn > mx
+            {
+                return Err(self.err_i(format!("constraint min ({mn}) is greater than max ({mx})")));
+            }
+            base = TypeAst::Constrained { inner: Box::new(base), min, max };
         }
 
-        if matches!(self.peek(), Token::LParen) {
-            self.advance();
-
-            if matches!(self.peek(), Token::Keyword(Keyword::Delta)) {
-                self.advance();
-
-                let fixed_len = if matches!(self.peek(), Token::Comma) {
-                    self.advance();
-                    let (n_span, n_line) = self.here();
-                    let raw = self.expect_number()?;
-                    let n = usize::try_from(raw).map_err(|_| {
-                        self.err_invalid_at(
-                            format!("fixed size `{raw}` is out of range"),
-                            n_span,
-                            n_line,
-                        )
-                    })?;
-                    Some(n)
-                } else {
-                    None
-                };
-
-                self.expect(Token::RParen, "')'")?;
-
+        if self.eat(T::LParen) {
+            if self.eat_kw(K::Delta) {
+                let len = if self.eat(T::Comma) { Some(self.parse_usize()?) } else { None };
+                self.expect(T::RParen, "')'")?;
                 base = match base {
-                    TypeAst::Array(inner) => match fixed_len {
-                        Some(n) => TypeAst::FixedDeltaArray(inner, n),
-                        None => TypeAst::DeltaArray(inner),
-                    },
-                    other => {
-                        return Err(self.err_invalid(format!(
-                            "`(delta)` is only valid on integer arrays, not `{:?}`",
-                            other
-                        )));
+                    TypeAst::Array(i) => len.map_or(TypeAst::DeltaArray(i.clone()), |n| TypeAst::FixedDeltaArray(i, n)),
+                    o => {
+                        return Err(self.err_i(format!("`(delta)` is only valid on integer arrays, not `{o:?}`")));
                     }
                 };
             } else {
-                let (n_span, n_line) = self.here();
-                let raw = self.expect_number()?;
-                let n = usize::try_from(raw).map_err(|_| {
-                    self.err_invalid_at(
-                        format!("fixed size `{raw}` is out of range"),
-                        n_span,
-                        n_line,
-                    )
-                })?;
-
-                if matches!(self.peek(), Token::Comma) {
-                    return Err(
-                        self.err_invalid("unexpected `,` after size; did you mean `(delta, N)`?")
-                    );
+                let n = self.parse_usize()?;
+                if matches!(self.peek(), T::Comma) {
+                    return Err(self.err_i("unexpected `,` after size; did you mean `(delta, N)`?"));
                 }
-
-                self.expect(Token::RParen, "')'")?;
-
-                base =
-                    match base {
-                        TypeAst::Array(inner) => TypeAst::FixedArray(inner, n),
-                        TypeAst::Named(ref name) if name == "string" || name == "str" => {
-                            TypeAst::FixedString(n)
-                        }
-                        TypeAst::Map(k, v) => TypeAst::FixedMap(k, v, n),
-                        other => return Err(self.err_invalid(format!(
-                            "`(N)` suffix is only valid on arrays, maps and `string`, not `{:?}`",
-                            other
-                        ))),
-                    };
+                self.expect(T::RParen, "')'")?;
+                base = match base {
+                    TypeAst::Array(i) => TypeAst::FixedArray(i, n),
+                    TypeAst::Named(ref s) if s == "string" || s == "str" => TypeAst::FixedString(n),
+                    TypeAst::Map(k, v) => TypeAst::FixedMap(k, v, n),
+                    o => {
+                        return Err(self.err_i(format!("`(N)` suffix is only valid on arrays, maps and `string`, not `{o:?}`")));
+                    }
+                };
             }
         }
-
-        if matches!(self.peek(), Token::QuestionMark) {
-            self.advance();
+        if self.eat(T::QuestionMark) {
             base = TypeAst::Optional(Box::new(base));
         }
-
         Ok(base)
     }
 
-    fn parse_diff_block(&mut self) -> Result<Vec<DiffAst>, ParseError> {
-        self.expect_keyword(Keyword::Diff)?;
-        self.expect(Token::LBrace, "'{'")?;
-        let ops = self.parse_diff_ops()?;
-        self.expect(Token::RBrace, "'}'")?;
-        Ok(ops)
-    }
-
     fn parse_diff_ops(&mut self) -> Result<Vec<DiffAst>, ParseError> {
-        let mut ops = Vec::new();
-        let mut seen = HashSet::new();
-
-        loop {
-            let doc = self.parse_doc_comments();
-            match self.peek().clone() {
-                Token::RBrace | Token::Eof => break,
-                Token::Plus => {
-                    let op = self.parse_diff_add(doc)?;
-                    let name = match &op {
-                        DiffAst::Add { field } => &field.name,
-                        DiffAst::AddConst { field } => &field.name,
-                        _ => unreachable!(),
-                    };
-                    if !seen.insert(name.clone()) {
-                        return Err(self.err_invalid(format!(
-                            "field `{}` has multiple diff operations",
-                            name
-                        )));
+        let (mut ops, mut seen) = (Vec::new(), HashSet::new());
+        while !matches!(self.peek(), T::RBrace | T::Eof) {
+            let doc = self.parse_docs();
+            let op = match self.peek().clone() {
+                T::Plus => {
+                    let (s, l) = self.here();
+                    self.advance();
+                    let name = self.expect_ident()?;
+                    match self.parse_field_entry(name, doc, s, l)? {
+                        FieldEntry::Field(field) => DiffAst::Add { field },
+                        FieldEntry::Const(field) => DiffAst::AddConst { field },
                     }
-                    ops.push(op);
                 }
-                Token::Minus => {
-                    let op = self.parse_diff_remove()?;
-                    let name = match &op {
-                        DiffAst::Remove { name, .. } => name,
-                        _ => unreachable!(),
-                    };
-                    if !seen.insert(name.clone()) {
-                        return Err(self.err_invalid(format!(
-                            "field `{}` has multiple diff operations",
-                            name
-                        )));
-                    }
-                    ops.push(op);
+                T::Minus => {
+                    let (s, l) = self.here();
+                    self.advance();
+                    let name = self.expect_ident()?;
+                    DiffAst::Remove { name, span: self.spanned(s), line: l }
                 }
-                Token::Tilde => {
-                    let op = self.parse_diff_tilde()?;
-                    let name = match &op {
-                        DiffAst::Rename { from, .. }
-                        | DiffAst::Transform { from, .. }
-                        | DiffAst::TransformConst { from, .. } => from,
-                        DiffAst::UpdateType { name, .. } | DiffAst::UpdateConst { name, .. } => {
-                            name
-                        }
-                        _ => unreachable!(),
-                    };
-                    if !seen.insert(name.clone()) {
-                        return Err(self.err_invalid(format!(
-                            "field `{}` has multiple diff operations",
-                            name
-                        )));
-                    }
-                    ops.push(op);
-                }
-                got => return Err(self.err_unexpected(got, "+ / - / ~")),
-            }
-        }
-
-        Ok(ops)
-    }
-
-    fn parse_diff_add(&mut self, doc: Vec<String>) -> Result<DiffAst, ParseError> {
-        let (start_span, start_line) = self.here();
-        self.advance();
-        let name = self.expect_ident()?;
-        self.expect(Token::Colon, "':'")?;
-
-        let is_const = matches!(self.peek(), Token::Keyword(Keyword::Const));
-
-        if is_const {
-            self.advance();
-            self.reject_const_modifiers()?;
-            let ty = self.parse_type()?;
-            self.expect(Token::Equals, "'='")?;
-            let value = self.parse_default()?;
-            Ok(DiffAst::AddConst {
-                field: ConstFieldAst {
-                    name,
-                    ty,
-                    value,
-                    doc,
-                    span: start_span.join(self.last_consumed_span()),
-                    line: start_line,
-                },
-            })
-        } else {
-            let (seekable, lazy) = self.parse_field_modifiers()?;
-            let ty = self.parse_type()?;
-            let default = if matches!(self.peek(), Token::Equals) {
-                self.advance();
-                Some(self.parse_default()?)
-            } else {
-                None
+                T::Tilde => self.parse_diff_tilde()?,
+                got => return Err(self.err_u(got, "+ / - / ~")),
             };
-            Ok(DiffAst::Add {
-                field: FieldAst {
-                    name,
-                    ty,
-                    default,
-                    lazy,
-                    seekable,
-                    doc,
-                    span: start_span.join(self.last_consumed_span()),
-                    line: start_line,
-                },
-            })
+            let n = op.target_name().to_string();
+            if !seen.insert(n.clone()) {
+                return Err(self.err_i(format!("field `{n}` has multiple diff operations")));
+            }
+            ops.push(op);
         }
-    }
-
-    fn parse_diff_remove(&mut self) -> Result<DiffAst, ParseError> {
-        let (start_span, start_line) = self.here();
-        self.advance();
-        let name = self.expect_ident()?;
-        Ok(DiffAst::Remove {
-            name,
-            span: start_span.join(self.last_consumed_span()),
-            line: start_line,
-        })
+        Ok(ops)
     }
 
     fn parse_diff_tilde(&mut self) -> Result<DiffAst, ParseError> {
-        let (start_span, start_line) = self.here();
+        let (start, line) = self.here();
         self.advance();
-
         let from = self.expect_ident()?;
-
-        let mut rename_to: Option<String> = None;
-        let mut ty: Option<TypeAst> = None;
-        let mut lazy = false;
-        let mut seekable = false;
-
-        if matches!(self.peek(), Token::Arrow) {
-            self.advance();
-            rename_to = Some(self.expect_ident()?);
-        }
-
-        if matches!(self.peek(), Token::Colon) {
-            self.advance();
-
-            if matches!(self.peek(), Token::Keyword(Keyword::Const)) {
-                self.advance();
+        let rename = if self.eat(T::Arrow) { Some(self.expect_ident()?) } else { None };
+        let (mut ty, mut lazy, mut seekable) = (None, false, false);
+        if self.eat(T::Colon) {
+            if self.eat_kw(K::Const) {
                 let ty = self.parse_type()?;
-                self.expect(Token::Equals, "'='")?;
+                self.expect(T::Equals, "'='")?;
                 let value = self.parse_default()?;
-                return Ok(match rename_to {
-                    Some(to) => DiffAst::TransformConst {
-                        from,
-                        to,
-                        ty,
-                        value,
-                        span: start_span.join(self.last_consumed_span()),
-                        line: start_line,
-                    },
-                    None => DiffAst::UpdateConst {
-                        name: from,
-                        ty,
-                        value,
-                        span: start_span.join(self.last_consumed_span()),
-                        line: start_line,
-                    },
+                let span = self.spanned(start);
+                return Ok(match rename {
+                    Some(to) => DiffAst::TransformConst { from, to, ty, value, span, line },
+                    None => DiffAst::UpdateConst { name: from, ty, value, span, line },
                 });
             }
-
-            (seekable, lazy) = self.parse_field_modifiers()?;
+            (seekable, lazy) = self.parse_mods()?;
             ty = Some(self.parse_type()?);
         }
-
-        match (rename_to, ty) {
-            (Some(to), Some(ty)) => Ok(DiffAst::Transform {
-                from,
-                to,
-                ty: Some(ty),
-                lazy,
-                seekable,
-                span: start_span.join(self.last_consumed_span()),
-                line: start_line,
-            }),
-            (Some(to), None) => Ok(DiffAst::Rename {
-                from,
-                to,
-                span: start_span.join(self.last_consumed_span()),
-                line: start_line,
-            }),
-            (None, Some(ty)) => Ok(DiffAst::UpdateType {
-                name: from,
-                ty,
-                lazy,
-                seekable,
-                span: start_span.join(self.last_consumed_span()),
-                line: start_line,
-            }),
-            (None, None) => Err(self.err_unexpected(self.peek().clone(), "->, : or combination")),
+        let span = self.spanned(start);
+        match (rename, ty) {
+            (Some(to), Some(ty)) => Ok(DiffAst::Transform { from, to, ty: Some(ty), lazy, seekable, span, line }),
+            (Some(to), None) => Ok(DiffAst::Rename { from, to, span, line }),
+            (None, Some(ty)) => Ok(DiffAst::UpdateType { name: from, ty, lazy, seekable, span, line }),
+            (None, None) => Err(self.err_u(self.peek().clone(), "->, : or combination")),
         }
     }
 
-    /// Parses a trailing `(min: .., max: ..)` validation-constraint suffix
-    /// and wraps `base` in it. Mirrors `parse_vfloat_params`'s `Ident: value`
-    /// shape but only accepts `min`/`max` (no `step`) and applies as a
-    /// generic postfix on any already-parsed base type, not a dedicated
-    /// leading keyword like `vfloat`.
-    fn parse_constraint_suffix(&mut self, base: TypeAst) -> Result<TypeAst, ParseError> {
-        if matches!(base, TypeAst::VFloat { .. } | TypeAst::Constrained { .. }) {
-            return Err(self.err_invalid(
-                "cannot combine a validation constraint with `vfloat`'s own min/max, or stack two constraint suffixes",
-            ));
-        }
-        // Whether `base` is actually a number/array/map/string (as opposed to
-        // e.g. a struct or enum name, which the parser can't tell apart from
-        // a numeric scalar name yet) is validated later in the analyzer,
-        // once type resolution knows what `base` actually refers to.
-
-        self.expect(Token::LParen, "'('")?;
-
-        let mut min: Option<f64> = None;
-        let mut max: Option<f64> = None;
-
-        while !matches!(self.peek(), Token::RParen | Token::Eof) {
+    fn parse_f64_params(&mut self, allow_step: bool) -> Result<FloatParams, ParseError> {
+        self.expect(T::LParen, "'('")?;
+        let (mut min, mut max, mut step) = (None, None, None);
+        let ctx = if allow_step { "vfloat" } else { "constraint" };
+        while !matches!(self.peek(), T::RParen | T::Eof) {
             let key = self.expect_ident()?;
-            self.expect(Token::Colon, "':'")?;
-            let value = self.parse_vfloat_number()?;
-
-            let slot = match key.as_str() {
-                "min" => &mut min,
-                "max" => &mut max,
-                other => {
-                    return Err(self.err_invalid(format!(
-                        "unknown constraint parameter `{}` (expected `min` or `max`)",
-                        other
-                    )));
+            self.expect(T::Colon, "':'")?;
+            let neg = self.eat(T::Minus);
+            let (tok, s, l) = self.next_spanned();
+            let v: f64 = match tok {
+                T::FloatLiteral(f) => f.parse().map_err(|_| self.err_ia(format!("Invalid float literal context: {f}"), s, l))?,
+                T::IntLiteral(n) => {
+                    n.parse().map_err(|_| self.err_ia(format!("Invalid number context for float translation: {n}"), s, l))?
+                }
+                got => return Err(self.err_ua(got, "number", s, l)),
+            };
+            let slot = match (key.as_str(), allow_step) {
+                ("min", _) => &mut min,
+                ("max", _) => &mut max,
+                ("step", true) => &mut step,
+                (o, true) => {
+                    return Err(self.err_i(format!("unknown vfloat parameter `{o}` (expected `min`, `max`, or `step`)")));
+                }
+                (o, false) => {
+                    return Err(self.err_i(format!("unknown constraint parameter `{o}` (expected `min` or `max`)")));
                 }
             };
-
-            if slot.replace(value).is_some() {
-                return Err(self.err_invalid(format!("duplicate `{}` in constraint", key)));
+            if slot.replace(if neg { -v } else { v }).is_some() {
+                return Err(self.err_i(format!("duplicate `{key}` in {ctx}")));
             }
-
-            if matches!(self.peek(), Token::Comma) {
-                self.advance();
-            }
+            self.eat(T::Comma);
         }
-
-        self.expect(Token::RParen, "')'")?;
-
-        if min.is_none() && max.is_none() {
-            return Err(self.err_invalid("constraint requires at least one of `min` or `max`"));
-        }
-        if let (Some(mn), Some(mx)) = (min, max)
-            && mn > mx
-        {
-            return Err(
-                self.err_invalid(format!("constraint min ({mn}) is greater than max ({mx})"))
-            );
-        }
-
-        Ok(TypeAst::Constrained {
-            inner: Box::new(base),
-            min,
-            max,
-        })
+        self.expect(T::RParen, "')'")?;
+        Ok((min, max, step))
     }
 
-    fn parse_vfloat_params(&mut self) -> Result<TypeAst, ParseError> {
-        self.expect(Token::LParen, "'('")?;
-
-        let mut min: Option<f64> = None;
-        let mut max: Option<f64> = None;
-        let mut step: Option<f64> = None;
-
-        while !matches!(self.peek(), Token::RParen | Token::Eof) {
-            let key = self.expect_ident()?;
-            self.expect(Token::Colon, "':'")?;
-            let value = self.parse_vfloat_number()?;
-
-            let slot = match key.as_str() {
-                "min" => &mut min,
-                "max" => &mut max,
-                "step" => &mut step,
-                other => {
-                    return Err(self.err_invalid(format!(
-                        "unknown vfloat parameter `{}` (expected `min`, `max`, or `step`)",
-                        other
-                    )));
-                }
-            };
-
-            if slot.replace(value).is_some() {
-                return Err(self.err_invalid(format!("duplicate `{}` in vfloat", key)));
+    fn parse_num_default(&mut self, neg: bool) -> Result<DefaultValue, ParseError> {
+        match self.next_spanned() {
+            (T::FloatLiteral(f), s, l) => {
+                let v: f64 = f.parse().map_err(|_| self.err_ia(format!("Invalid float: {f}"), s, l))?;
+                Ok(DefaultValue::Float(if neg { -v } else { v }))
             }
-
-            if matches!(self.peek(), Token::Comma) {
-                self.advance();
+            (T::IntLiteral(n), s, l) => {
+                let v: i128 = n.parse().map_err(|_| self.err_ia(format!("Invalid integer (exceeds i64): {n}"), s, l))?;
+                Ok(DefaultValue::Int(if neg { -v } else { v }))
             }
-        }
-
-        self.expect(Token::RParen, "')'")?;
-
-        match (min, max, step) {
-            (Some(min), Some(max), Some(step)) => Ok(TypeAst::VFloat { min, max, step }),
-            _ => Err(self.err_invalid("vfloat requires `min`, `max`, and `step`")),
+            (got, s, l) => Err(self.err_ua(got, "number after '-'", s, l)),
         }
     }
 
-    fn parse_vfloat_number(&mut self) -> Result<f64, ParseError> {
-        let negative = if matches!(self.peek(), Token::Minus) {
-            self.advance();
-            true
-        } else {
-            false
-        };
-
-        let (span, line) = self.here();
-        let val = match self.advance() {
-            Token::FloatLiteral(f) => f.parse::<f64>().map_err(|_| {
-                self.err_invalid_at(format!("Invalid float literal context: {}", f), span, line)
-            })?,
-            Token::IntLiteral(n) => n.parse::<f64>().map_err(|_| {
-                self.err_invalid_at(
-                    format!("Invalid number context for float translation: {}", n),
-                    span,
-                    line,
-                )
-            })?,
-            got => return Err(self.err_unexpected_at(got, "number", span, line)),
-        };
-
-        Ok(if negative { -val } else { val })
-    }
-
-    fn parse_default(&mut self) -> Result<DefaultValueAst, ParseError> {
+    fn parse_default(&mut self) -> Result<DefaultValue, ParseError> {
         match self.peek().clone() {
-            Token::Keyword(Keyword::True) => {
+            T::Keyword(K::True) => {
                 self.advance();
-                Ok(DefaultValueAst::Bool(true))
+                Ok(DefaultValue::Bool(true))
             }
-            Token::Keyword(Keyword::False) => {
+            T::Keyword(K::False) => {
                 self.advance();
-                Ok(DefaultValueAst::Bool(false))
+                Ok(DefaultValue::Bool(false))
             }
-            Token::StringLiteral(s) => {
+            T::StringLiteral(s) => {
                 self.advance();
-                Ok(DefaultValueAst::Str(s.to_string()))
+                Ok(DefaultValue::Str(s.into()))
             }
-            Token::FloatLiteral(f) => {
-                let (span, line) = self.here();
+            T::FloatLiteral(_) | T::IntLiteral(_) => self.parse_num_default(false),
+            T::Minus => {
                 self.advance();
-                let val = f.parse::<f64>().map_err(|_| {
-                    self.err_invalid_at(format!("Invalid float: {}", f), span, line)
-                })?;
-                Ok(DefaultValueAst::Float(val))
+                self.parse_num_default(true)
             }
-            Token::IntLiteral(n) => {
-                let (span, line) = self.here();
+            T::LBracket => {
                 self.advance();
-                let val = n.parse::<i128>().map_err(|_| {
-                    self.err_invalid_at(format!("Invalid integer (exceeds i64): {}", n), span, line)
-                })?;
-                Ok(DefaultValueAst::Int(val))
-            }
-            Token::LBracket => {
-                self.advance();
-
-                if matches!(self.peek(), Token::DotDot) {
-                    self.advance();
-                    let elem = self.parse_default()?;
-                    self.expect(Token::RBracket, "']'")?;
-                    return Ok(DefaultValueAst::Repeat(Box::new(elem)));
+                if self.eat(T::DotDot) {
+                    let el = self.parse_default()?;
+                    self.expect(T::RBracket, "']'")?;
+                    return Ok(DefaultValue::Repeat(Box::new(el)));
                 }
-
-                let mut elements = Vec::new();
-                while !matches!(self.peek(), Token::RBracket | Token::Eof) {
-                    elements.push(self.parse_default()?);
-                    if matches!(self.peek(), Token::Comma) {
-                        self.advance();
-                    }
+                let mut els = Vec::new();
+                while !matches!(self.peek(), T::RBracket | T::Eof) {
+                    els.push(self.parse_default()?);
+                    self.eat(T::Comma);
                 }
-                self.expect(Token::RBracket, "']'")?;
-                Ok(DefaultValueAst::Array(elements))
+                self.expect(T::RBracket, "']'")?;
+                Ok(DefaultValue::Array(els))
             }
-            Token::LBrace => {
-                self.advance();
-                let mut pairs = Vec::new();
-                while !matches!(self.peek(), Token::RBrace | Token::Eof) {
-                    let k = self.parse_default()?;
-                    self.expect(Token::Colon, "':'")?;
-                    let v = self.parse_default()?;
-                    if matches!(self.peek(), Token::Comma) {
-                        self.advance();
-                    }
-                    pairs.push((k, v));
+            T::LBrace => Ok(DefaultValue::Map(self.braced(|p| {
+                let mut ps = Vec::new();
+                while !matches!(p.peek(), T::RBrace | T::Eof) {
+                    let k = p.parse_default()?;
+                    p.expect(T::Colon, "':'")?;
+                    let v = p.parse_default()?;
+                    p.eat(T::Comma);
+                    ps.push((k, v));
                 }
-                self.expect(Token::RBrace, "'}'")?;
-                Ok(DefaultValueAst::Map(pairs))
-            }
-            Token::Minus => {
+                Ok(ps)
+            })?)),
+            T::LParen => {
                 self.advance();
-                let (span, line) = self.here();
-                match self.peek().clone() {
-                    Token::FloatLiteral(f) => {
-                        self.advance();
-                        let val = f.parse::<f64>().map_err(|_| {
-                            self.err_invalid_at(format!("Invalid float: {}", f), span, line)
-                        })?;
-                        Ok(DefaultValueAst::Float(-val))
-                    }
-                    Token::IntLiteral(n) => {
-                        self.advance();
-                        let val = n.parse::<i128>().map_err(|_| {
-                            self.err_invalid_at(
-                                format!("Invalid integer (exceeds i64): {}", n),
-                                span,
-                                line,
-                            )
-                        })?;
-                        Ok(DefaultValueAst::Int(-val))
-                    }
-                    got => Err(self.err_unexpected_at(got, "number after '-'", span, line)),
-                }
+                Ok(DefaultValue::Tuple(self.delimited(T::RParen, "',' or ')'", Self::parse_default)?))
             }
-            Token::LParen => {
+            T::Identifier(ty) => {
                 self.advance();
-                let mut elements = Vec::new();
-
-                loop {
-                    elements.push(self.parse_default()?);
-                    match self.peek().clone() {
-                        Token::Comma => {
-                            self.advance();
-                        }
-                        Token::RParen => {
-                            self.advance();
-                            break;
-                        }
-                        got => return Err(self.err_unexpected(got, "',' or ')'")),
-                    }
-                }
-
-                Ok(DefaultValueAst::Tuple(elements))
-            }
-            Token::Identifier(ty) => {
-                self.advance();
-
-                if matches!(self.peek(), Token::LParen) {
-                    self.advance();
-                    let mut kvs = Vec::new();
-                    let mut seen = HashSet::new();
-
-                    while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                        let flag_name = self.expect_ident()?;
-                        self.expect(Token::Colon, "':'")?;
-
-                        let (span, line) = self.here();
-                        let val = match self.advance() {
-                            Token::Keyword(Keyword::True) => true,
-                            Token::Keyword(Keyword::False) => false,
-                            got => {
-                                return Err(self.err_unexpected_at(
-                                    got,
-                                    "true or false",
-                                    span,
-                                    line,
-                                ));
-                            }
+                if self.eat(T::LParen) {
+                    let (mut kvs, mut seen) = (Vec::new(), HashSet::new());
+                    while !matches!(self.peek(), T::RParen | T::Eof) {
+                        let flag = self.expect_ident()?;
+                        self.expect(T::Colon, "':'")?;
+                        let val = match self.next_spanned() {
+                            (T::Keyword(K::True), _, _) => true,
+                            (T::Keyword(K::False), _, _) => false,
+                            (got, s, l) => return Err(self.err_ua(got, "true or false", s, l)),
                         };
-
-                        if !seen.insert(flag_name.clone()) {
-                            return Err(self.err_invalid(format!(
-                                "duplicate default assignment for flag `{}`",
-                                flag_name
-                            )));
+                        if !seen.insert(flag.clone()) {
+                            return Err(self.err_i(format!("duplicate default assignment for flag `{flag}`")));
                         }
-
-                        kvs.push((flag_name, val));
-
-                        if matches!(self.peek(), Token::Comma) {
-                            self.advance();
-                        }
+                        kvs.push((flag, val));
+                        self.eat(T::Comma);
                     }
-                    self.expect(Token::RParen, "')'")?;
-                    Ok(DefaultValueAst::BitsetLiteral {
-                        ty: ty.to_string(),
-                        kvs,
-                    })
+                    self.expect(T::RParen, "')'")?;
+                    Ok(DefaultValue::BitsetLiteral { ty_name: ty.into(), kvs })
                 } else {
-                    self.expect(Token::ColonColon, "'::'")?;
-                    let variant = self.expect_ident()?;
-                    Ok(DefaultValueAst::EnumVariant {
-                        ty: ty.to_string(),
-                        variant,
-                    })
+                    self.expect(T::ColonColon, "'::'")?;
+                    Ok(DefaultValue::EnumVariant { ty_name: ty.into(), variant: self.expect_ident()? })
                 }
             }
-            got => Err(self.err_unexpected(got, "default value")),
+            got => Err(self.err_u(got, "default value")),
         }
     }
 }

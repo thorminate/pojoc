@@ -16,7 +16,7 @@ name = "pojoc"
 path = "src/main.rs"
 
 [dependencies]
-pojoc-build = { path = "../build", version = "0.9.0", default-features = false, features = ["serde"] }
+pojoc-build = { path = "../build", version = "0.9.1", default-features = false, features = ["serde"] }
 clap = { workspace = true, features = ["derive"] }
 heck.workspace = true
 serde_json.workspace = true

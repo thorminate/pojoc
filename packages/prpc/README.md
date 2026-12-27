@@ -12,7 +12,7 @@ The npm package version and the WebSocket protocol version are independent.
 
 ```sh
 npm install @pojoc/prpc@0.1.1
-npm install -D @pojoc/cli@0.9.0
+npm install -D @pojoc/cli@0.9.1
 ```
 
 You can also build the pRPC tarball from a checkout.
