@@ -185,6 +185,7 @@ pub(super) fn constraint_guard_expr(val: &str, field: &str, min: Option<f64>, ma
 pub struct RustOptions {
     pub emit_serde: bool,
 }
+#[allow(clippy::derivable_impls)]
 impl Default for RustOptions {
     fn default() -> Self {
         Self { emit_serde: cfg!(feature = "serde") }

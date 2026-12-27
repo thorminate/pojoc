@@ -407,7 +407,7 @@ impl Gen<'_> {
         }
 
         let tail_bits: Vec<_> =
-            rest.iter().filter(|fl| tail_ids.contains(&fl.field_id)).filter_map(|fl| fl.target_name().map(&idx_of)).collect();
+            rest.iter().filter(|fl| tail_ids.contains(&fl.field_id)).filter_map(|fl| fl.target_name().map(idx_of)).collect();
         let total = fixed_total(blast);
         let base = if blast_ids.is_empty() { "__pos" } else { "__blast_start" };
         if masked && !tail_bits.is_empty() {
@@ -450,7 +450,7 @@ impl Gen<'_> {
                     opt_idx += 1;
                 }
                 let rem: Vec<_> =
-                    rest[i + 1..].iter().filter(|f| tail_ids.contains(&f.field_id)).filter_map(|f| f.target_name().map(&idx_of)).collect();
+                    rest[i + 1..].iter().filter(|f| tail_ids.contains(&f.field_id)).filter_map(|f| f.target_name().map(idx_of)).collect();
                 if !rem.is_empty() {
                     ln!(self, "if {} {{ break 'tail; }}", no_bit_test(&rem));
                 }

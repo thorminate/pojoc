@@ -14,6 +14,7 @@ pub struct CodegenContext {
     pub emit_serde: bool,
 }
 
+#[allow(clippy::derivable_impls)]
 impl Default for CodegenContext {
     fn default() -> Self {
         Self {
